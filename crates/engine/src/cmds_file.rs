@@ -34,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Import to Stage…",
             menu: "File/Import",
             shortcut: Some("Ctrl+R"),
-            params: "{path (.svg, .png, .jpg; or a .wav, .ogg or .mp3 sound: onto a new layer at the playhead), x?, y? (top-left on the stage; default: centred), cx?, cy? (centred on that point instead), layer? (new (default) | active: a one-layer drawing goes into the active layer's keyframe at the playhead), match_stage?: false (SVG only: set the stage to the SVG size rounded up to whole pixels, and place it at the origin unless coordinates are given)}",
+            params: "{path (.svg, .png, .jpg, .psd; or a .wav, .ogg or .mp3 sound: onto a new layer at the playhead), x?, y? (top-left on the stage; default: centred), cx?, cy? (centred on that point instead), layer? (new (default) | active: a one-layer drawing goes into the active layer's keyframe at the playhead), match_stage?: false (SVG only: set the stage to the SVG size rounded up to whole pixels, and place it at the origin unless coordinates are given)}",
             mutates: true,
             run: import_to_stage,
         },
@@ -374,38 +374,63 @@ pub(crate) fn import_to_stage(s: &mut Session, p: &Value) -> Result<Value> {
     if crate::cmds_sound::is_sound(&path) {
         return crate::cmds_sound::import_to_stage(s, &path);
     }
-    if !matches!(ext.as_deref(), Some("svg" | "png" | "jpg" | "jpeg")) {
-        return Err(EngineError::Param("Import to Stage reads SVG drawings, PNG or JPEG images, and WAV, Ogg Vorbis or MP3 sounds".into()));
+    if !matches!(ext.as_deref(), Some("svg" | "png" | "jpg" | "jpeg" | "psd")) {
+        return Err(EngineError::Param("Import to Stage reads SVG drawings, PNG, JPEG or PSD images, and WAV, Ogg Vorbis or MP3 sounds".into()));
     }
     let size = crate::vfs::len(&path)?;
     if size > MAX_IMPORT_BYTES {
         return Err(EngineError::Format(format!("{} is too large to import", path.display())));
     }
     let bytes = crate::vfs::read(&path)?;
-    let (drawing, bitmap) = if ext.as_deref() == Some("svg") {
-        (anicraft_svg::import(&bytes).map_err(|e| EngineError::Format(format!("{}: {e}", path.display())))?, None)
+    struct StageLayer {
+        name: Option<String>,
+        visible: bool,
+        mask: Option<anicraft_svg::ImportedMask>,
+        elements: Vec<anicraft_svg::ImportedElement>,
+    }
+    let (width, height, mut layers, bitmap, report_summary, skipped, missing_fonts) = if ext.as_deref() == Some("svg") {
+        let drawing = anicraft_svg::import(&bytes).map_err(|e| EngineError::Format(format!("{}: {e}", path.display())))?;
+        if drawing.is_empty() {
+            return Err(EngineError::State(format!("{} has no shapes AniCraft can import yet. {}", path.display(), drawing.report.summary())));
+        }
+        let summary = drawing.report.summary();
+        let (w, h, rpt) = (drawing.width, drawing.height, drawing.report);
+        let mapped: Vec<StageLayer> = drawing.layers.into_iter().map(|l| StageLayer { name: None, visible: true, mask: l.mask, elements: l.elements }).collect();
+        (w, h, mapped, None, summary, rpt.skipped, rpt.missing_fonts)
+    } else if ext.as_deref() == Some("psd") {
+        let psd = crate::psd::import(s, &path, &bytes)?;
+        let summary = psd.report_summary();
+        let mapped: Vec<StageLayer> = psd.layers.into_iter().map(|l| StageLayer { name: Some(l.name), visible: l.visible, mask: None, elements: vec![l.element] }).collect();
+        let mut skipped = std::collections::BTreeMap::new();
+        if psd.skipped > 0 {
+            skipped.insert("layer".to_string(), psd.skipped);
+        }
+        (psd.width, psd.height, mapped, psd.last_bitmap, summary, skipped, std::collections::BTreeSet::new())
     } else {
         let drawing = import_image(s, &path, bytes)?;
-        (drawing, s.doc.bitmaps.last().map(|b| b.id.0))
+        if drawing.is_empty() {
+            return Err(EngineError::State(format!("{} has no shapes AniCraft can import yet. {}", path.display(), drawing.report.summary())));
+        }
+        let summary = drawing.report.summary();
+        let (w, h, rpt) = (drawing.width, drawing.height, drawing.report);
+        let mapped: Vec<StageLayer> = drawing.layers.into_iter().map(|l| StageLayer { name: None, visible: true, mask: l.mask, elements: l.elements }).collect();
+        (w, h, mapped, s.doc.bitmaps.last().map(|b| b.id.0), summary, rpt.skipped, rpt.missing_fonts)
     };
-    if drawing.is_empty() {
-        return Err(EngineError::State(format!("{} has no shapes AniCraft can import yet. {}", path.display(), drawing.report.summary())));
-    }
     let mut stage = s.doc.stage;
     let (default_x, default_y) = if match_stage {
-        stage.width = svg_stage_edge(drawing.width)?;
-        stage.height = svg_stage_edge(drawing.height)?;
+        stage.width = svg_stage_edge(width)?;
+        stage.height = svg_stage_edge(height)?;
         (0.0, 0.0)
     } else {
-        ((stage.width as f32 - drawing.width) * 0.5, (stage.height as f32 - drawing.height) * 0.5)
+        ((stage.width as f32 - width) * 0.5, (stage.height as f32 - height) * 0.5)
     };
     // `cx`/`cy` centre it on a point (a drop, ADR 0059); `x`/`y` give its top-left corner.
     let x = match opt_f32(p, "cx")? {
-        Some(cx) => cx - drawing.width * 0.5,
+        Some(cx) => cx - width * 0.5,
         None => opt_f32(p, "x")?.unwrap_or(default_x),
     };
     let y = match opt_f32(p, "cy")? {
-        Some(cy) => cy - drawing.height * 0.5,
+        Some(cy) => cy - height * 0.5,
         None => opt_f32(p, "y")?.unwrap_or(default_y),
     };
     let onto_active = match opt_str(p, "layer")? {
@@ -434,11 +459,9 @@ pub(crate) fn import_to_stage(s: &mut Session, p: &Value) -> Result<Value> {
         key.elements = els;
         if frame == 0 { vec![Arc::new(key)] } else { vec![Arc::new(anicraft_doc::Keyframe::new(0, frame)), Arc::new(key)] }
     };
-    let texts = drawing.elements().filter(|e| matches!(e.kind, anicraft_doc::ElementKind::Text(_))).count();
-    let count = drawing.elements().count();
-    let masks = drawing.layers.iter().filter(|l| l.mask.is_some()).count();
-    let (width, height, report) = (drawing.width, drawing.height, drawing.report);
-    let mut layers = drawing.layers;
+    let texts = layers.iter().flat_map(|l| l.elements.iter()).filter(|e| matches!(e.kind, anicraft_doc::ElementKind::Text(_))).count();
+    let count: usize = layers.iter().map(|l| l.elements.len()).sum();
+    let masks = layers.iter().filter(|l| l.mask.is_some()).count();
     let (layer_id, ids, made, folder) = if onto_active && layers.len() == 1 && masks == 0 {
         // Onto the active layer's keyframe at the playhead, as a drop on the stage puts it.
         let els = elements(s, layers.pop().map(|l| l.elements).unwrap_or_default());
@@ -496,7 +519,9 @@ pub(crate) fn import_to_stage(s: &mut Session, p: &Value) -> Result<Value> {
                 inside = Some(ml.id);
                 stack.push(ml);
             }
-            let mut cl = new_layer(s, format!("Layer {}", n + 1), anicraft_doc::LayerKind::Normal, inside);
+            let layer_name = l.name.unwrap_or_else(|| format!("Layer {}", n + 1));
+            let mut cl = new_layer(s, layer_name, anicraft_doc::LayerKind::Normal, inside);
+            cl.visible = l.visible;
             let els = elements(s, l.elements);
             if top.is_none() {
                 top = Some((cl.id, els.iter().map(|e| e.id).collect()));
@@ -527,9 +552,9 @@ pub(crate) fn import_to_stage(s: &mut Session, p: &Value) -> Result<Value> {
         "bitmap": bitmap,
         "width": width,
         "height": height,
-        "report": report.summary(),
-        "skipped": report.skipped,
-        "missing_fonts": report.missing_fonts,
+        "report": report_summary,
+        "skipped": skipped,
+        "missing_fonts": missing_fonts,
     }))
 }
 

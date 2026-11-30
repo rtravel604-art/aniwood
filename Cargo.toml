@@ -50,6 +50,8 @@ craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "b67b9f90c5
 # The compound binary container ([MS-CFB]) of legacy Flash 8–CS4 .fla files (ADR 0120). The same
 # reviewed commit as craft-xfl and craft-xml.
 craft-cfb = { git = "https://github.com/storytold/craft-libs", rev = "b67b9f90c50091a3090f93fa054c34e409edba11" }
+# Adobe Photoshop PSD/PSB reader for Import to Stage. The same reviewed commit as craft-mime.
+craft-psd = { git = "https://github.com/storytold/craft-libs", rev = "f0f4758c01581d79577b9bf5046c06f4e77b1f18" }
 # The Unicode bidi algorithm (UAX #9) for text that mixes directions (ADR 0130): only the `bidi`
 # module, which brings unicode-bidi and unicode-bidi-mirroring (both MIT OR Apache-2.0).
 craft-text = { git = "https://github.com/storytold/craft-libs", rev = "f0f4758c01581d79577b9bf5046c06f4e77b1f18", default-features = false, features = ["bidi"] }

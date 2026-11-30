@@ -30,6 +30,8 @@ craft-webp.workspace = true
 regex.workspace = true
 # CSV and TSV data tables (ADR 0118).
 craft-csv.workspace = true
+# Adobe Photoshop PSD/PSB reader for Import to Stage.
+craft-psd.workspace = true
 
 [dev-dependencies]
 anicraft-xml.workspace = true
