@@ -10,6 +10,9 @@ use std::sync::Arc;
 /// Maximum group nesting depth traversed when importing a PSD.
 const MAX_GROUP_DEPTH: usize = 32;
 
+/// Maximum total decoded RGBA pixel bytes admitted per PSD import (512 MiB).
+pub(crate) const MAX_DECODED_PSD_BYTES: u64 = 512 * 1024 * 1024;
+
 /// One imported PSD layer in paint order (bottom first).
 pub(crate) struct PsdLayer {
     pub name: String,
@@ -41,15 +44,29 @@ impl PsdImport {
 /// Decodes a `.psd` file into bitmaps and positioned bitmap-filled shapes, one layer per PSD
 /// raster layer (or one layer from the merged composite if the file has no layer records).
 pub(crate) fn import(s: &mut Session, path: &std::path::Path, bytes: &[u8]) -> Result<PsdImport> {
+    import_with_budget(s, path, bytes, MAX_DECODED_PSD_BYTES)
+}
+
+fn import_with_budget(s: &mut Session, path: &std::path::Path, bytes: &[u8], budget_bytes: u64) -> Result<PsdImport> {
     let psd = PsdFile::from_bytes(bytes).map_err(|e| EngineError::Format(format!("{}: {e}", path.display())))?;
     let (doc_w, doc_h) = (psd.header.width, psd.header.height);
     if doc_w == 0 || doc_h == 0 {
         return Err(EngineError::State(format!("{} has an empty canvas", path.display())));
     }
 
-    let mut collector = Collector { s, bitmaps: Vec::new(), layers: Vec::new(), visited_non_empty: 0, skipped: 0 };
+    let mut collector = Collector {
+        s,
+        path,
+        bitmaps: Vec::new(),
+        layers: Vec::new(),
+        visited_non_empty: 0,
+        skipped: 0,
+        decoded_bytes: 0,
+        budget_bytes,
+    };
 
     if psd.layers().is_empty() {
+        collector.admit_pixels(u64::from(doc_w), u64::from(doc_h))?;
         let img = psd.composite_rgba8().map_err(|e| EngineError::Format(format!("{}: {e}", path.display())))?;
         let name: String = path.file_stem().map_or_else(|| "Background".into(), |n| n.to_string_lossy().chars().take(128).collect());
         if let Some((bmp, layer)) = build_layer(collector.s, name, true, 1.0, img) {
@@ -71,7 +88,7 @@ pub(crate) fn import(s: &mut Session, path: &std::path::Path, bytes: &[u8]) -> R
             })
             .count();
         let tree = psd.layer_tree_max_depth(MAX_GROUP_DEPTH);
-        collector.visit(&psd, &tree, true, 1.0);
+        collector.visit(&psd, &tree, true, 1.0)?;
         collector.skipped += total_non_empty.saturating_sub(collector.visited_non_empty);
     }
 
@@ -90,16 +107,42 @@ pub(crate) fn import(s: &mut Session, path: &std::path::Path, bytes: &[u8]) -> R
     })
 }
 
+fn layer_rgba_bytes(width: u64, height: u64) -> Option<u64> {
+    width.checked_mul(height)?.checked_mul(4)
+}
+
 struct Collector<'a> {
     s: &'a mut Session,
+    path: &'a std::path::Path,
     bitmaps: Vec<Arc<Bitmap>>,
     layers: Vec<PsdLayer>,
     visited_non_empty: usize,
     skipped: usize,
+    decoded_bytes: u64,
+    budget_bytes: u64,
 }
 
 impl Collector<'_> {
-    fn visit(&mut self, psd: &PsdFile, nodes: &[LayerNode], parent_visible: bool, parent_alpha: f32) {
+    fn admit_pixels(&mut self, width: u64, height: u64) -> Result<()> {
+        let layer_bytes = layer_rgba_bytes(width, height).ok_or_else(|| self.budget_error())?;
+        let next_total = self.decoded_bytes.checked_add(layer_bytes).ok_or_else(|| self.budget_error())?;
+        if next_total > self.budget_bytes {
+            return Err(self.budget_error());
+        }
+        self.decoded_bytes = next_total;
+        Ok(())
+    }
+
+    fn budget_error(&self) -> EngineError {
+        let mib = self.budget_bytes / (1024 * 1024);
+        if mib > 0 {
+            EngineError::Format(format!("{} exceeds the {mib} MiB decoded pixel budget for PSD import", self.path.display()))
+        } else {
+            EngineError::Format(format!("{} exceeds the {} byte decoded pixel budget for PSD import", self.path.display(), self.budget_bytes))
+        }
+    }
+
+    fn visit(&mut self, psd: &PsdFile, nodes: &[LayerNode], parent_visible: bool, parent_alpha: f32) -> Result<()> {
         for node in nodes {
             match node {
                 LayerNode::Group { index, children, .. } => {
@@ -107,16 +150,17 @@ impl Collector<'_> {
                         Some(rec) => (parent_visible && rec.is_visible(), parent_alpha * (f32::from(rec.opacity) / 255.0)),
                         None => (parent_visible, parent_alpha),
                     };
-                    self.visit(psd, children, vis, alpha);
+                    self.visit(psd, children, vis, alpha)?;
                 }
                 LayerNode::Layer { index } => {
                     let Some(layer) = psd.layer(*index) else {
                         continue;
                     };
                     let (rw, rh) = (layer.record.rect.width(), layer.record.rect.height());
-                    if rw == 0 || rh == 0 {
+                    if rw <= 0 || rh <= 0 {
                         continue;
                     }
+                    self.admit_pixels(rw as u64, rh as u64)?;
                     self.visited_non_empty += 1;
                     let Ok(mut img) = layer.rgba8() else {
                         self.skipped += 1;
@@ -142,6 +186,7 @@ impl Collector<'_> {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -149,7 +194,7 @@ fn build_layer(s: &mut Session, name: String, visible: bool, alpha: f32, img: Rg
     let id = BitmapId(s.doc.alloc_id());
     let (w, h) = (img.width, img.height);
     let (left, top) = (img.left, img.top);
-    let bitmap = Bitmap::from_rgba(id, name.clone(), w, h, img.data)?;
+    let bitmap = Bitmap::from_rgba_stored(id, name.clone(), w, h, &img.data)?;
     let shape = Shape {
         path: Arc::new(Path::rect(0.0, 0.0, w as f32, h as f32)),
         fill: Some(Paint::Bitmap { bitmap: id, repeat: false, matrix: Affine::IDENTITY }),
@@ -287,6 +332,66 @@ mod tests {
             assert_eq!(v["skipped"]["layer"], 1);
             assert_eq!(v["report"], "1 layer could not be imported.");
         }
+    }
+
+    #[test]
+    fn import_with_budget_accepts_within_limit_and_rejects_excess_without_partial_state() {
+        let mut b = PsdBuilder::new(4, 4);
+        b.push_layer(LayerSpec::new("First", 0, 0, 4, 4, PixelData::Rgba8([255, 0, 0, 255].repeat(16))));
+        b.push_layer(LayerSpec::new("Second", 0, 0, 4, 4, PixelData::Rgba8([0, 255, 0, 255].repeat(16))));
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let bytes = b.to_bytes().unwrap_or_default();
+        assert!(!bytes.is_empty());
+
+        let path = std::path::Path::new("budget.psd");
+        // Two 4x4 RGBA layers = 128 bytes total.
+        let mut ok_session = Session::new(anicraft_doc::Document::default());
+        let ok_res = super::import_with_budget(&mut ok_session, path, &bytes, 128);
+        assert!(ok_res.is_ok());
+        assert_eq!(ok_session.doc.bitmaps.len(), 2);
+
+        // Budget of 100 bytes admits the first 64-byte layer, then rejects the second before decoding.
+        let mut err_session = Session::new(anicraft_doc::Document::default());
+        let before_layers = err_session.timeline().layers.len();
+        let err_res = super::import_with_budget(&mut err_session, path, &bytes, 100);
+        assert!(matches!(err_res, Err(crate::EngineError::Format(ref m)) if m.contains("decoded pixel budget")));
+        assert_eq!(err_session.doc.bitmaps.len(), 0);
+        assert_eq!(err_session.timeline().layers.len(), before_layers);
+    }
+
+    #[test]
+    fn import_to_stage_rejects_over_512_mib_psd_before_decoding_layers_and_leaves_stage_clean() {
+        let mut b = PsdBuilder::new(4, 4);
+        b.push_layer(LayerSpec::new("Small", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4))));
+        b.push_layer(LayerSpec::new("Huge", 0, 0, 2, 2, PixelData::Rgba8([0, 255, 0, 255].repeat(4))));
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let built = b.build();
+        assert!(built.is_ok());
+        let Ok(mut psd) = built else {
+            return;
+        };
+        // Mutate the second layer's rect to 12000x12000 (~549 MiB RGBA) without changing its
+        // 2x2 channel payload: if rgba8() were called, it would fail with a channel-size error
+        // instead of the 512 MiB budget error.
+        if let Some(rec) = psd.layers_mut().get_mut(1) {
+            rec.rect = craft_psd::Rect { top: 0, left: 0, bottom: 12000, right: 12000 };
+        }
+        let bytes = psd.to_bytes().unwrap_or_default();
+        assert!(!bytes.is_empty());
+
+        let path = std::env::temp_dir().join(format!("anicraft-psd-budget-{}.psd", std::process::id()));
+        let wrote = std::fs::write(&path, &bytes);
+        assert!(wrote.is_ok());
+
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let before_layers = s.timeline().layers.len();
+        let before_bitmaps = s.doc.bitmaps.len();
+        let res = s.execute("file.import", &json!({"path": path.display().to_string()}));
+        let _ = std::fs::remove_file(&path);
+
+        assert!(matches!(res, Err(crate::EngineError::Format(ref m)) if m.contains("512 MiB decoded pixel budget")));
+        assert_eq!(s.timeline().layers.len(), before_layers);
+        assert_eq!(s.doc.bitmaps.len(), before_bitmaps);
     }
 }
 
