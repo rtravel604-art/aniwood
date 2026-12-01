@@ -4,7 +4,7 @@ use crate::{EngineError, Result, Session};
 use anicraft_doc::{Bitmap, BitmapId, ElementKind, Paint, Shape};
 use anicraft_geom::{Affine, FillRule, Path};
 use anicraft_svg::ImportedElement;
-use craft_psd::layer::{CHANNEL_REAL_USER_MASK, CHANNEL_USER_MASK};
+use craft_psd::layer::{CHANNEL_REAL_USER_MASK, CHANNEL_USER_MASK, LayerMask};
 use craft_psd::{BlendMode, GrayImage, LayerNode, LayerRecord, PsdFile, RgbaImage, SectionType};
 use std::sync::Arc;
 
@@ -264,7 +264,7 @@ impl Collector<'_> {
                         continue;
                     };
                     if has_mask && let Some(Ok(mask)) = layer.user_mask() {
-                        apply_user_mask(&mut img, &mask);
+                        apply_user_mask(&mut img, &mask, user_mask_is_relative(layer.record));
                     }
                     let raw_name = layer.name();
                     let name: String = if raw_name.trim().is_empty() {
@@ -309,9 +309,27 @@ fn build_layer(s: &mut Session, name: String, visible: bool, alpha: f32, img: Rg
     Some((Arc::new(bitmap), PsdLayer { name, visible, element }))
 }
 
-fn apply_user_mask(img: &mut RgbaImage, mask: &GrayImage) {
+fn user_mask_is_relative(record: &LayerRecord) -> bool {
+    let Some(m) = record.layer_mask() else {
+        return false;
+    };
+    let flags = if record.channel(CHANNEL_REAL_USER_MASK).is_some() {
+        m.real.map_or(m.flags, |r| r.flags)
+    } else if record.channel(CHANNEL_USER_MASK).is_some() {
+        m.flags
+    } else {
+        return false;
+    };
+    flags & LayerMask::FLAG_RELATIVE != 0
+}
+
+fn apply_user_mask(img: &mut RgbaImage, mask: &GrayImage, relative: bool) {
     let (iw, ih) = (img.width as usize, img.height as usize);
-    let (m_left, m_top) = (i64::from(mask.left), i64::from(mask.top));
+    let (m_left, m_top) = if relative {
+        (i64::from(mask.left) + i64::from(img.left), i64::from(mask.top) + i64::from(img.top))
+    } else {
+        (i64::from(mask.left), i64::from(mask.top))
+    };
     let (m_right, m_bottom) = (m_left + i64::from(mask.width), m_top + i64::from(mask.height));
     let mw = mask.width as usize;
 
@@ -851,6 +869,93 @@ mod tests {
         if let Ok((pm2, _)) = rendered2 {
             let rgba2 = pm2.to_rgba8();
             assert_eq!([rgba2[0], rgba2[1], rgba2[2], rgba2[3]], [255, 0, 0, 255], "visible PSD layer on active layer must render");
+        }
+    }
+
+    fn render_psd_bytes(bytes: &[u8]) -> Vec<u8> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut doc = anicraft_doc::Document::default();
+        doc.stage.width = 4;
+        doc.stage.height = 4;
+        let path = std::env::temp_dir().join(format!(
+            "anicraft-psd-mask-pos-{}-{}.psd",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        assert!(std::fs::write(&path, bytes).is_ok());
+        let mut s = Session::new(doc);
+        let res = s.execute("file.import", &json!({"path": path.display().to_string(), "x": 0.0, "y": 0.0}));
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_ok());
+
+        let dl = anicraft_doc::evaluate(&s.doc, 0);
+        let mut view = anicraft_render::View::stage(&s.doc, 1.0);
+        view.background = None;
+        let rendered = anicraft_render::render(&dl, &view);
+        assert!(rendered.is_ok());
+        rendered.map(|(pm, _)| pm.to_rgba8()).unwrap_or_default()
+    }
+
+    #[test]
+    fn relative_and_absolute_user_masks_apply_in_document_coordinates() {
+        let pixel = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 4 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        // Layer at (2, 1), 2x1 opaque red, with a 1x1 white relative mask at (0, 0) and black default (0).
+        let mut rel = PsdBuilder::new(4, 4);
+        let mut rel_layer = LayerSpec::new("Rel", 2, 1, 2, 1, PixelData::Rgba8([255, 0, 0, 255].repeat(2)));
+        rel_layer.mask = Some(MaskSpec {
+            rect: craft_psd::Rect { top: 0, left: 0, bottom: 1, right: 1 },
+            data: vec![255],
+            default_color: 0,
+            disabled: false,
+        });
+        rel.push_layer(rel_layer);
+        rel.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let built_rel = rel.build();
+        assert!(built_rel.is_ok());
+        let Ok(mut psd_rel) = built_rel else {
+            return;
+        };
+        if let Some(rec) = psd_rel.layers_mut().get_mut(0)
+            && let MaskData::Mask(m) = &mut rec.mask
+        {
+            m.flags |= super::LayerMask::FLAG_RELATIVE;
+        }
+        let rgba_rel = render_psd_bytes(&psd_rel.to_bytes().unwrap_or_default());
+        assert_eq!(pixel(&rgba_rel, 2, 1), [255, 0, 0, 255], "relative mask at (0,0) must reveal layer origin (2,1)");
+        assert_eq!(pixel(&rgba_rel, 3, 1), [0, 0, 0, 0], "pixel outside relative mask must use black default");
+
+        // Equivalent absolute mask at (2, 1) without FLAG_RELATIVE must not be offset again.
+        let mut abs = PsdBuilder::new(4, 4);
+        let mut abs_layer = LayerSpec::new("Abs", 2, 1, 2, 1, PixelData::Rgba8([255, 0, 0, 255].repeat(2)));
+        abs_layer.mask = Some(MaskSpec {
+            rect: craft_psd::Rect { top: 1, left: 2, bottom: 2, right: 3 },
+            data: vec![255],
+            default_color: 0,
+            disabled: false,
+        });
+        abs.push_layer(abs_layer);
+        abs.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let rgba_abs = render_psd_bytes(&abs.to_bytes().unwrap_or_default());
+        assert_eq!(pixel(&rgba_abs, 2, 1), [255, 0, 0, 255], "absolute mask at (2,1) must reveal (2,1)");
+        assert_eq!(pixel(&rgba_abs, 3, 1), [0, 0, 0, 0], "pixel outside absolute mask must use black default");
+
+        // When CHANNEL_REAL_USER_MASK (-3) is present, user_mask_is_relative must read real.flags.
+        if let Some(rec) = psd_rel.layers_mut().get_mut(0) {
+            rec.channels.push(craft_psd::ChannelData::new(super::CHANNEL_REAL_USER_MASK, Some(craft_psd::Compression::Raw), vec![255]));
+            if let MaskData::Mask(m) = &mut rec.mask {
+                m.flags = super::LayerMask::FLAG_RELATIVE;
+                m.real = Some(craft_psd::RealMask {
+                    flags: 0,
+                    background: 0,
+                    rect: craft_psd::Rect { top: 1, left: 2, bottom: 2, right: 3 },
+                });
+            }
+            assert!(!super::user_mask_is_relative(rec), "real mask flags must take precedence when -3 is present");
         }
     }
 }
