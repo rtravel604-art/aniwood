@@ -784,5 +784,74 @@ mod tests {
         assert_eq!(bl, 255);
         assert!((126..=130).contains(&a));
     }
+
+    #[test]
+    fn import_single_hidden_and_visible_psd_layer_onto_active_layer_preserves_visibility() {
+        let mut doc = anicraft_doc::Document::default();
+        doc.stage.width = 4;
+        doc.stage.height = 4;
+        let mut s = Session::new(doc);
+        // Pre-existing visible green artwork on the active layer.
+        let existing_id = anicraft_doc::ElementId(s.doc.alloc_id());
+        let existing = std::sync::Arc::new(anicraft_doc::Element {
+            id: existing_id,
+            name: "ExistingGreen".into(),
+            transform: anicraft_geom::Affine::IDENTITY,
+            color: anicraft_doc::ColorEffect::default(),
+            kind: anicraft_doc::ElementKind::Shape(anicraft_doc::Shape {
+                path: std::sync::Arc::new(anicraft_geom::Path::rect(0.0, 0.0, 4.0, 4.0)),
+                fill: Some(anicraft_doc::Paint::Solid(anicraft_doc::Rgba::new(0.0, 1.0, 0.0, 1.0))),
+                stroke: None,
+                fill_rule: anicraft_geom::FillRule::NonZero,
+                merge: false,
+                warp: None,
+            }),
+        });
+        assert!(s.editable_keyframe().is_ok());
+        if let Ok(kf) = s.editable_keyframe() {
+            kf.elements.push(existing);
+        }
+
+        let make_single = |visible: bool| {
+            let mut b = PsdBuilder::new(4, 4);
+            let mut layer = LayerSpec::new("RedLayer", 0, 0, 4, 4, PixelData::Rgba8([255, 0, 0, 255].repeat(16)));
+            layer.visible = visible;
+            b.push_layer(layer);
+            b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+            b.to_bytes().unwrap_or_default()
+        };
+
+        let hidden_path = std::env::temp_dir().join(format!("anicraft-psd-active-hidden-{}.psd", std::process::id()));
+        assert!(std::fs::write(&hidden_path, make_single(false)).is_ok());
+        let res = s.execute("file.import", &json!({"path": hidden_path.display().to_string(), "x": 0.0, "y": 0.0, "layer": "active"}));
+        let _ = std::fs::remove_file(&hidden_path);
+        assert!(res.is_ok());
+        assert!(s.timeline().layers.iter().all(|l| l.visible), "active layer must stay visible");
+
+        let dl = anicraft_doc::evaluate(&s.doc, 0);
+        let mut view = anicraft_render::View::stage(&s.doc, 1.0);
+        view.background = None;
+        let rendered = anicraft_render::render(&dl, &view);
+        assert!(rendered.is_ok());
+        if let Ok((pm, _)) = rendered {
+            let rgba = pm.to_rgba8();
+            assert_eq!([rgba[0], rgba[1], rgba[2], rgba[3]], [0, 255, 0, 255], "hidden PSD layer must stay hidden while existing green artwork stays visible");
+        }
+
+        // Importing a visible single-layer PSD onto the active layer draws it normally.
+        let visible_path = std::env::temp_dir().join(format!("anicraft-psd-active-visible-{}.psd", std::process::id()));
+        assert!(std::fs::write(&visible_path, make_single(true)).is_ok());
+        let res2 = s.execute("file.import", &json!({"path": visible_path.display().to_string(), "x": 0.0, "y": 0.0, "layer": "active"}));
+        let _ = std::fs::remove_file(&visible_path);
+        assert!(res2.is_ok());
+
+        let dl2 = anicraft_doc::evaluate(&s.doc, 0);
+        let rendered2 = anicraft_render::render(&dl2, &view);
+        assert!(rendered2.is_ok());
+        if let Ok((pm2, _)) = rendered2 {
+            let rgba2 = pm2.to_rgba8();
+            assert_eq!([rgba2[0], rgba2[1], rgba2[2], rgba2[3]], [255, 0, 0, 255], "visible PSD layer on active layer must render");
+        }
+    }
 }
 

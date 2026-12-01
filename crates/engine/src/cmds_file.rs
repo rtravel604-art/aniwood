@@ -464,7 +464,28 @@ pub(crate) fn import_to_stage(s: &mut Session, p: &Value) -> Result<Value> {
     let masks = layers.iter().filter(|l| l.mask.is_some()).count();
     let (layer_id, ids, made, folder) = if onto_active && layers.len() == 1 && masks == 0 {
         // Onto the active layer's keyframe at the playhead, as a drop on the stage puts it.
-        let els = elements(s, layers.pop().map(|l| l.elements).unwrap_or_default());
+        let popped = layers.pop();
+        let l_visible = popped.as_ref().is_none_or(|l| l.visible);
+        let l_name = popped.as_ref().and_then(|l| l.name.clone()).unwrap_or_else(|| name.clone());
+        let els = elements(s, popped.map(|l| l.elements).unwrap_or_default());
+        let els = if l_visible || els.is_empty() {
+            els
+        } else {
+            // Preserve a hidden imported layer's visibility without hiding unrelated artwork
+            // already on the active layer.
+            let mut inner = anicraft_doc::Layer::new(anicraft_doc::LayerId(s.doc.alloc_id()), l_name.clone());
+            inner.visible = false;
+            let mut kf = anicraft_doc::Keyframe::new(0, 1);
+            kf.elements = els;
+            inner.keyframes = vec![Arc::new(kf)];
+            vec![Arc::new(anicraft_doc::Element {
+                id: anicraft_doc::ElementId(s.doc.alloc_id()),
+                name: l_name,
+                transform: anicraft_geom::Affine::IDENTITY,
+                color: anicraft_doc::ColorEffect::default(),
+                kind: anicraft_doc::ElementKind::Group { members: anicraft_doc::Timeline { layers: vec![Arc::new(inner)] } },
+            })]
+        };
         let ids: Vec<anicraft_doc::ElementId> = els.iter().map(|e| e.id).collect();
         s.editable_keyframe()?.elements.extend(els);
         (s.layer, ids, 0, None)
