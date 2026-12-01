@@ -471,9 +471,12 @@ pub(crate) fn import_to_stage(s: &mut Session, p: &Value) -> Result<Value> {
     } else if layers.len() == 1 && masks == 0 {
         // One layer, named after the file, as Import to Stage always made.
         crate::cmds_timeline::new_layer(s, &json!({"name": name}))?;
-        let els = elements(s, layers.pop().map(|l| l.elements).unwrap_or_default());
+        let popped = layers.pop();
+        let l_visible = popped.as_ref().is_none_or(|l| l.visible);
+        let els = elements(s, popped.map(|l| l.elements).unwrap_or_default());
         let ids: Vec<anicraft_doc::ElementId> = els.iter().map(|e| e.id).collect();
         let layer = s.layer_mut(None)?;
+        layer.visible = l_visible;
         layer.keyframes = keys(els);
         layer.normalize();
         (layer.id, ids, 1, None)

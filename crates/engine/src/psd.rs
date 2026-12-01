@@ -5,7 +5,7 @@ use anicraft_doc::{Bitmap, BitmapId, ElementKind, Paint, Shape};
 use anicraft_geom::{Affine, FillRule, Path};
 use anicraft_svg::ImportedElement;
 use craft_psd::layer::{CHANNEL_REAL_USER_MASK, CHANNEL_USER_MASK};
-use craft_psd::{GrayImage, LayerNode, LayerRecord, PsdFile, RgbaImage, SectionType};
+use craft_psd::{BlendMode, GrayImage, LayerNode, LayerRecord, PsdFile, RgbaImage, SectionType};
 use std::sync::Arc;
 
 /// Maximum group nesting depth traversed when importing a PSD.
@@ -55,11 +55,11 @@ fn import_with_budget(s: &mut Session, path: &std::path::Path, bytes: &[u8], bud
         return Err(EngineError::State(format!("{} has an empty canvas", path.display())));
     }
 
+    let mut layers = Vec::new();
     let mut collector = Collector {
         s,
         path,
         bitmaps: Vec::new(),
-        layers: Vec::new(),
         visited_non_empty: 0,
         skipped: 0,
         decoded_bytes: 0,
@@ -72,7 +72,7 @@ fn import_with_budget(s: &mut Session, path: &std::path::Path, bytes: &[u8], bud
         let name: String = path.file_stem().map_or_else(|| "Background".into(), |n| n.to_string_lossy().chars().take(128).collect());
         if let Some((bmp, layer)) = build_layer(collector.s, name, true, 1.0, img) {
             collector.bitmaps.push(bmp);
-            collector.layers.push(layer);
+            layers.push(layer);
         } else {
             collector.skipped += 1;
         }
@@ -89,11 +89,11 @@ fn import_with_budget(s: &mut Session, path: &std::path::Path, bytes: &[u8], bud
             })
             .count();
         let tree = psd.layer_tree_max_depth(MAX_GROUP_DEPTH);
-        collector.visit(&psd, &tree, true, 1.0)?;
+        collector.visit(&psd, &tree, true, 1.0, &mut layers)?;
         collector.skipped += total_non_empty.saturating_sub(collector.visited_non_empty);
     }
 
-    if collector.layers.is_empty() {
+    if layers.is_empty() {
         return Err(EngineError::State(format!("{} has no layers AniCraft can import.", path.display())));
     }
 
@@ -102,7 +102,7 @@ fn import_with_budget(s: &mut Session, path: &std::path::Path, bytes: &[u8], bud
     Ok(PsdImport {
         width: doc_w as f32,
         height: doc_h as f32,
-        layers: collector.layers,
+        layers,
         last_bitmap,
         skipped: collector.skipped,
     })
@@ -149,7 +149,6 @@ struct Collector<'a> {
     s: &'a mut Session,
     path: &'a std::path::Path,
     bitmaps: Vec<Arc<Bitmap>>,
-    layers: Vec<PsdLayer>,
     visited_non_empty: usize,
     skipped: usize,
     decoded_bytes: u64,
@@ -189,15 +188,65 @@ impl Collector<'_> {
         }
     }
 
-    fn visit(&mut self, psd: &PsdFile, nodes: &[LayerNode], parent_visible: bool, parent_alpha: f32) -> Result<()> {
+    fn visit(&mut self, psd: &PsdFile, nodes: &[LayerNode], parent_visible: bool, parent_alpha: f32, out: &mut Vec<PsdLayer>) -> Result<()> {
         for node in nodes {
             match node {
                 LayerNode::Group { index, children, .. } => {
-                    let (vis, alpha) = match psd.layers().get(*index) {
-                        Some(rec) => (parent_visible && rec.is_visible(), parent_alpha * (f32::from(rec.opacity) / 255.0)),
-                        None => (parent_visible, parent_alpha),
-                    };
-                    self.visit(psd, children, vis, alpha)?;
+                    if let Some(rec) = psd.layers().get(*index)
+                        && rec.blend_mode == BlendMode::Normal
+                        && rec.opacity < 255
+                    {
+                        // Normal-mode groups with opacity < 255 composite their children at full
+                        // group opacity first, then fade the combined result as one isolated unit.
+                        let mut group_layers = Vec::new();
+                        self.visit(psd, children, true, 1.0, &mut group_layers)?;
+                        if !group_layers.is_empty() {
+                            let raw_name = rec.name();
+                            let name: String = if raw_name.trim().is_empty() {
+                                format!("Group {}", index + 1)
+                            } else {
+                                raw_name.chars().take(128).collect()
+                            };
+                            let member_layers: Vec<Arc<anicraft_doc::Layer>> = group_layers
+                                .into_iter()
+                                .rev()
+                                .map(|gl| {
+                                    let mut layer = anicraft_doc::Layer::new(anicraft_doc::LayerId(self.s.doc.alloc_id()), gl.name);
+                                    layer.visible = gl.visible;
+                                    let el_id = anicraft_doc::ElementId(self.s.doc.alloc_id());
+                                    let el = Arc::new(anicraft_doc::Element {
+                                        id: el_id,
+                                        name: gl.element.name,
+                                        transform: gl.element.transform,
+                                        color: anicraft_doc::ColorEffect::opacity(gl.element.alpha),
+                                        kind: gl.element.kind,
+                                    });
+                                    let mut kf = anicraft_doc::Keyframe::new(0, 1);
+                                    kf.elements = vec![el];
+                                    layer.keyframes = vec![Arc::new(kf)];
+                                    Arc::new(layer)
+                                })
+                                .collect();
+                            let group_alpha = (parent_alpha * (f32::from(rec.opacity) / 255.0)).clamp(0.0, 1.0);
+                            let element = ImportedElement {
+                                name: name.clone(),
+                                transform: Affine::IDENTITY,
+                                alpha: group_alpha,
+                                kind: ElementKind::Group { members: anicraft_doc::Timeline { layers: member_layers } },
+                            };
+                            out.push(PsdLayer {
+                                name,
+                                visible: parent_visible && rec.is_visible(),
+                                element,
+                            });
+                        }
+                    } else {
+                        let (vis, alpha) = match psd.layers().get(*index) {
+                            Some(rec) => (parent_visible && rec.is_visible(), parent_alpha * (f32::from(rec.opacity) / 255.0)),
+                            None => (parent_visible, parent_alpha),
+                        };
+                        self.visit(psd, children, vis, alpha, out)?;
+                    }
                 }
                 LayerNode::Layer { index } => {
                     let Some(layer) = psd.layer(*index) else {
@@ -227,7 +276,7 @@ impl Collector<'_> {
                     let alpha = (parent_alpha * (f32::from(layer.record.opacity) / 255.0)).clamp(0.0, 1.0);
                     if let Some((bmp, psd_layer)) = build_layer(self.s, name, visible, alpha, img) {
                         self.bitmaps.push(bmp);
-                        self.layers.push(psd_layer);
+                        out.push(psd_layer);
                     } else {
                         self.skipped += 1;
                     }
@@ -601,6 +650,139 @@ mod tests {
         assert!(matches!(res, Err(crate::EngineError::Format(ref m)) if m.contains("512 MiB decoded pixel budget")));
         assert_eq!(s.timeline().layers.len(), before_layers);
         assert_eq!(s.doc.bitmaps.len(), before_bitmaps);
+    }
+
+    fn render_psd_pixel(bytes: &[u8]) -> [u8; 4] {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut doc = anicraft_doc::Document::default();
+        doc.stage.width = 4;
+        doc.stage.height = 4;
+        let path = std::env::temp_dir().join(format!(
+            "anicraft-psd-render-{}-{}.psd",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let wrote = std::fs::write(&path, bytes);
+        assert!(wrote.is_ok());
+
+        let mut s = Session::new(doc);
+        let res = s.execute("file.import", &json!({"path": path.display().to_string(), "x": 0.0, "y": 0.0}));
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_ok());
+
+        let dl = anicraft_doc::evaluate(&s.doc, 0);
+        let mut view = anicraft_render::View::stage(&s.doc, 1.0);
+        view.background = None;
+        let rendered = anicraft_render::render(&dl, &view);
+        assert!(rendered.is_ok());
+        let Ok((pm, _)) = rendered else {
+            return [0; 4];
+        };
+        let rgba = pm.to_rgba8();
+        [rgba[0], rgba[1], rgba[2], rgba[3]]
+    }
+
+    #[test]
+    fn normal_group_opacity_fades_composited_children_as_one_unit() {
+        let mut b = PsdBuilder::new(4, 4);
+        b.begin_group(GroupSpec { name: "Group".into(), opacity: 128, blend_mode: super::BlendMode::Normal, visible: true, open: true });
+        b.push_layer(LayerSpec::new("Red", 0, 0, 4, 4, PixelData::Rgba8([255, 0, 0, 255].repeat(16))));
+        b.push_layer(LayerSpec::new("Blue", 0, 0, 4, 4, PixelData::Rgba8([0, 0, 255, 255].repeat(16))));
+        assert!(b.end_group().is_ok());
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let bytes = b.to_bytes().unwrap_or_default();
+
+        let [r, g, bl, a] = render_psd_pixel(&bytes);
+        assert_eq!(r, 0, "lower red layer must not bleed through opaque blue layer");
+        assert_eq!(g, 0);
+        assert_eq!(bl, 255);
+        assert!((126..=130).contains(&a), "expected ~50% alpha (128), got {a}");
+    }
+
+    #[test]
+    fn full_opacity_and_child_opacity_groups_render_without_double_fading() {
+        let mut full = PsdBuilder::new(4, 4);
+        full.begin_group(GroupSpec { name: "Full".into(), opacity: 255, blend_mode: super::BlendMode::Normal, visible: true, open: true });
+        full.push_layer(LayerSpec::new("Red", 0, 0, 4, 4, PixelData::Rgba8([255, 0, 0, 255].repeat(16))));
+        full.push_layer(LayerSpec::new("Blue", 0, 0, 4, 4, PixelData::Rgba8([0, 0, 255, 255].repeat(16))));
+        assert!(full.end_group().is_ok());
+        full.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        assert_eq!(render_psd_pixel(&full.to_bytes().unwrap_or_default()), [0, 0, 255, 255]);
+
+        let mut child_fade = PsdBuilder::new(4, 4);
+        child_fade.begin_group(GroupSpec { name: "HalfGroup".into(), opacity: 128, blend_mode: super::BlendMode::Normal, visible: true, open: true });
+        let mut green = LayerSpec::new("HalfGreen", 0, 0, 4, 4, PixelData::Rgba8([0, 255, 0, 255].repeat(16)));
+        green.opacity = 128;
+        child_fade.push_layer(green);
+        assert!(child_fade.end_group().is_ok());
+        child_fade.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let [r, g, bl, a] = render_psd_pixel(&child_fade.to_bytes().unwrap_or_default());
+        assert_eq!((r, bl), (0, 0));
+        assert!(g >= 250, "expected green, got {g}");
+        assert!((62..=66).contains(&a), "expected ~(128/255)^2 alpha (~64), got {a}");
+    }
+
+    #[test]
+    fn nested_normal_groups_preserve_isolated_compositing_at_each_level() {
+        let mut b = PsdBuilder::new(4, 4);
+        b.begin_group(GroupSpec { name: "Outer".into(), opacity: 128, blend_mode: super::BlendMode::Normal, visible: true, open: true });
+        b.begin_group(GroupSpec { name: "Inner".into(), opacity: 128, blend_mode: super::BlendMode::Normal, visible: true, open: true });
+        b.push_layer(LayerSpec::new("Red", 0, 0, 4, 4, PixelData::Rgba8([255, 0, 0, 255].repeat(16))));
+        b.push_layer(LayerSpec::new("Blue", 0, 0, 4, 4, PixelData::Rgba8([0, 0, 255, 255].repeat(16))));
+        assert!(b.end_group().is_ok());
+        assert!(b.end_group().is_ok());
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let [r, g, bl, a] = render_psd_pixel(&b.to_bytes().unwrap_or_default());
+        assert_eq!(r, 0, "red must not bleed through inside nested isolated groups");
+        assert_eq!(g, 0);
+        assert_eq!(bl, 255);
+        assert!((62..=66).contains(&a), "expected ~(128/255)^2 alpha (~64), got {a}");
+    }
+
+    #[test]
+    fn pass_through_group_is_not_converted_to_isolated_normal_group() {
+        let mut b = PsdBuilder::new(4, 4);
+        b.begin_group(GroupSpec { name: "Pass".into(), opacity: 128, blend_mode: super::BlendMode::PassThrough, visible: true, open: true });
+        b.push_layer(LayerSpec::new("Red", 0, 0, 4, 4, PixelData::Rgba8([255, 0, 0, 255].repeat(16))));
+        b.push_layer(LayerSpec::new("Blue", 0, 0, 4, 4, PixelData::Rgba8([0, 0, 255, 255].repeat(16))));
+        assert!(b.end_group().is_ok());
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let res = super::import(&mut s, std::path::Path::new("pass.psd"), &b.to_bytes().unwrap_or_default());
+        assert!(res.is_ok());
+        if let Ok(psd) = res {
+            assert_eq!(psd.layers.len(), 2);
+            assert!(psd.layers.iter().all(|l| !matches!(l.element.kind, super::ElementKind::Group { .. })));
+        }
+    }
+
+    #[test]
+    fn normal_group_preserves_visibility_stacking_and_skips_empty_groups() {
+        let mut b = PsdBuilder::new(4, 4);
+        b.begin_group(GroupSpec { name: "Empty".into(), opacity: 128, blend_mode: super::BlendMode::Normal, visible: true, open: true });
+        assert!(b.end_group().is_ok());
+        b.begin_group(GroupSpec { name: "Visible".into(), opacity: 128, blend_mode: super::BlendMode::Normal, visible: true, open: true });
+        b.push_layer(LayerSpec::new("Blue", 0, 0, 4, 4, PixelData::Rgba8([0, 0, 255, 255].repeat(16))));
+        let mut hidden_red = LayerSpec::new("HiddenRed", 0, 0, 4, 4, PixelData::Rgba8([255, 0, 0, 255].repeat(16)));
+        hidden_red.visible = false;
+        b.push_layer(hidden_red);
+        assert!(b.end_group().is_ok());
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let bytes = b.to_bytes().unwrap_or_default();
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let res = super::import(&mut s, std::path::Path::new("vis.psd"), &bytes);
+        assert!(res.is_ok());
+        if let Ok(psd) = res {
+            assert_eq!(psd.layers.len(), 1, "empty group must not emit a layer");
+        }
+        let [r, _, bl, a] = render_psd_pixel(&bytes);
+        assert_eq!(r, 0, "hidden top red layer must remain hidden");
+        assert_eq!(bl, 255);
+        assert!((126..=130).contains(&a));
     }
 }
 
