@@ -112,9 +112,10 @@ fn layer_rgba_bytes(width: u64, height: u64) -> Option<u64> {
     width.checked_mul(height)?.checked_mul(4)
 }
 
-/// Estimated decoded 8-bit `GrayImage` byte size for the user mask channel that `Layer::user_mask`
-/// selects (`CHANNEL_REAL_USER_MASK` if present, else `CHANNEL_USER_MASK`).
-fn user_mask_bytes(record: &LayerRecord) -> Option<std::result::Result<u64, ()>> {
+/// Peak decoded byte size held simultaneously by `Layer::user_mask`: the native channel plane at
+/// `depth` (`ceil(w/8) * h` for 1-bit; `w * h * bytes_per_sample` for 8/16/32-bit) plus the
+/// converted 8-bit `GrayImage` buffer (`w * h`).
+fn user_mask_bytes(record: &LayerRecord, depth: u16) -> Option<std::result::Result<u64, ()>> {
     let id = if record.channel(CHANNEL_REAL_USER_MASK).is_some() {
         CHANNEL_REAL_USER_MASK
     } else if record.channel(CHANNEL_USER_MASK).is_some() {
@@ -127,7 +128,21 @@ fn user_mask_bytes(record: &LayerRecord) -> Option<std::result::Result<u64, ()>>
     if mw <= 0 || mh <= 0 {
         return Some(Ok(0));
     }
-    Some((mw as u64).checked_mul(mh as u64).ok_or(()))
+    let (w, h) = (mw as u64, mh as u64);
+    let Some(gray_bytes) = w.checked_mul(h) else {
+        return Some(Err(()));
+    };
+    let native_bytes = match depth {
+        1 => w.div_ceil(8).checked_mul(h),
+        8 => Some(gray_bytes),
+        16 => gray_bytes.checked_mul(2),
+        32 => gray_bytes.checked_mul(4),
+        _ => None,
+    };
+    let Some(native_bytes) = native_bytes else {
+        return Some(Err(()));
+    };
+    Some(native_bytes.checked_add(gray_bytes).ok_or(()))
 }
 
 struct Collector<'a> {
@@ -156,8 +171,8 @@ impl Collector<'_> {
         self.admit_bytes(layer_bytes)
     }
 
-    fn admit_user_mask(&mut self, record: &LayerRecord) -> Result<bool> {
-        let Some(res) = user_mask_bytes(record) else {
+    fn admit_user_mask(&mut self, record: &LayerRecord, depth: u16) -> Result<bool> {
+        let Some(res) = user_mask_bytes(record, depth) else {
             return Ok(false);
         };
         let mask_bytes = res.map_err(|()| self.budget_error())?;
@@ -193,7 +208,7 @@ impl Collector<'_> {
                         continue;
                     }
                     self.admit_pixels(rw as u64, rh as u64)?;
-                    let has_mask = self.admit_user_mask(layer.record)?;
+                    let has_mask = self.admit_user_mask(layer.record, psd.header.depth)?;
                     self.visited_non_empty += 1;
                     let Ok(mut img) = layer.rgba8() else {
                         self.skipped += 1;
@@ -443,15 +458,16 @@ mod tests {
         assert!(!bytes.is_empty());
 
         let path = std::path::Path::new("masked-budget.psd");
-        // 2x2 RGBA (16 bytes) + 2x2 GrayImage user mask (4 bytes) = 20 bytes total.
+        // 2x2 RGBA (16 bytes) + 2x2 8-bit user mask (4 native + 4 GrayImage = 8 bytes) = 24 bytes total.
         let mut ok_session = Session::new(anicraft_doc::Document::default());
-        assert!(super::import_with_budget(&mut ok_session, path, &bytes, 20).is_ok());
+        assert!(super::import_with_budget(&mut ok_session, path, &bytes, 24).is_ok());
         assert_eq!(ok_session.doc.bitmaps.len(), 1);
 
-        // 19 bytes admits the 16-byte layer but rejects the 4-byte user mask.
+        // 23 bytes admits the 16-byte layer (and would have admitted a 4-byte 1-bpp-only count)
+        // but rejects the 8-byte peak 8-bit mask allocation.
         let mut err_session = Session::new(anicraft_doc::Document::default());
         let before_layers = err_session.timeline().layers.len();
-        let err_res = super::import_with_budget(&mut err_session, path, &bytes, 19);
+        let err_res = super::import_with_budget(&mut err_session, path, &bytes, 23);
         assert!(matches!(err_res, Err(crate::EngineError::Format(ref m)) if m.contains("decoded pixel budget")));
         assert_eq!(err_session.doc.bitmaps.len(), 0);
         assert_eq!(err_session.timeline().layers.len(), before_layers);
@@ -470,8 +486,79 @@ mod tests {
                     });
                 }
             }
-            assert_eq!(psd.layers().first().and_then(super::user_mask_bytes), Some(Ok(100)));
+            assert_eq!(psd.layers().first().and_then(|r| super::user_mask_bytes(r, 8)), Some(Ok(200)));
         }
+    }
+
+    #[test]
+    fn user_mask_bytes_accounts_for_native_and_gray_buffers_across_depths() {
+        let mut b = PsdBuilder::new(16, 16);
+        let mut layer = LayerSpec::new("L", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        layer.mask = Some(MaskSpec {
+            rect: craft_psd::Rect { top: 0, left: 0, bottom: 3, right: 10 },
+            data: vec![255; 30],
+            default_color: 255,
+            disabled: false,
+        });
+        b.push_layer(layer);
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(256)));
+        let built = b.build();
+        assert!(built.is_ok());
+        let Ok(psd) = built else {
+            return;
+        };
+        let Some(rec) = psd.layers().first() else {
+            return;
+        };
+        // 10x3 mask: ceil(10/8)*3 + 30 = 6 + 30 = 36 bytes at 1-bit; 2x, 3x, 5x at 8/16/32-bit.
+        assert_eq!(super::user_mask_bytes(rec, 1), Some(Ok(36)));
+        assert_eq!(super::user_mask_bytes(rec, 8), Some(Ok(60)));
+        assert_eq!(super::user_mask_bytes(rec, 16), Some(Ok(90)));
+        assert_eq!(super::user_mask_bytes(rec, 32), Some(Ok(150)));
+        assert_eq!(super::user_mask_bytes(rec, 24), Some(Err(())));
+    }
+
+    #[test]
+    fn import_to_stage_rejects_32bit_user_mask_whose_gray_output_alone_fits_in_512_mib() {
+        let mut b = PsdBuilder::new(4, 4);
+        let mut layer = LayerSpec::new("Small32BitWithMask", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        layer.mask = Some(MaskSpec {
+            rect: craft_psd::Rect { top: 0, left: 0, bottom: 2, right: 2 },
+            data: vec![255; 4],
+            default_color: 255,
+            disabled: false,
+        });
+        b.push_layer(layer);
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let built = b.build();
+        assert!(built.is_ok());
+        let Ok(mut psd) = built else {
+            return;
+        };
+        // 32-bit PSD with a 22000x22000 mask: GrayImage alone is 484,000,000 bytes (< 512 MiB),
+        // but native (1,936,000,000) + GrayImage (484,000,000) = 2,420,000,000 bytes (> 512 MiB).
+        psd.header.depth = 32;
+        if let Some(rec) = psd.layers_mut().get_mut(0)
+            && let MaskData::Mask(m) = &mut rec.mask
+        {
+            m.rect = craft_psd::Rect { top: 0, left: 0, bottom: 22000, right: 22000 };
+        }
+        let bytes = psd.to_bytes().unwrap_or_default();
+        assert!(!bytes.is_empty());
+
+        let path = std::env::temp_dir().join(format!("anicraft-psd-32bit-mask-{}.psd", std::process::id()));
+        let wrote = std::fs::write(&path, &bytes);
+        assert!(wrote.is_ok());
+
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let before_layers = s.timeline().layers.len();
+        let before_bitmaps = s.doc.bitmaps.len();
+        let res = s.execute("file.import", &json!({"path": path.display().to_string()}));
+        let _ = std::fs::remove_file(&path);
+
+        assert!(matches!(res, Err(crate::EngineError::Format(ref m)) if m.contains("512 MiB decoded pixel budget")));
+        assert_eq!(s.timeline().layers.len(), before_layers);
+        assert_eq!(s.doc.bitmaps.len(), before_bitmaps);
     }
 
     #[test]
