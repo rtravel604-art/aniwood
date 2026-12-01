@@ -352,23 +352,31 @@ impl Collector<'_> {
             }
         }
         if !stack.clipped_names.is_empty() {
-            let noun = if stack.clipped_names.len() == 1 { "layer" } else { "layers" };
+            let (noun, verb) = if stack.clipped_names.len() == 1 {
+                ("layer", "is")
+            } else {
+                ("layers", "are")
+            };
             self.notes.push(format!(
-                "Flattened {} clipped {} ({}) into '{}'.",
-                stack.clipped_names.len(),
+                "Clipping stack \"{}\" was flattened into one bitmap. Clipped {} {} {} not independently editable in the imported timeline.",
+                stack.name,
                 noun,
-                stack.clipped_names.join(", "),
-                stack.name
+                format_quoted_list(&stack.clipped_names),
+                verb,
             ));
         }
         if !stack.hidden_clipped.is_empty() {
-            let noun = if stack.hidden_clipped.len() == 1 { "layer" } else { "layers" };
+            let (noun, verb) = if stack.hidden_clipped.len() == 1 {
+                ("layer", "was")
+            } else {
+                ("layers", "were")
+            };
             self.notes.push(format!(
-                "Omitted {} hidden clipped {} ({}) from '{}'.",
-                stack.hidden_clipped.len(),
+                "Hidden clipped {} {} {} omitted from clipping stack \"{}\".",
                 noun,
-                stack.hidden_clipped.join(", "),
-                stack.name
+                format_quoted_list(&stack.hidden_clipped),
+                verb,
+                stack.name,
             ));
         }
         if let Some((bmp, psd_layer)) = build_layer(self.s, stack.name, stack.visible, stack.parent_alpha, stack.img) {
@@ -376,6 +384,18 @@ impl Collector<'_> {
             out.push(psd_layer);
         } else {
             self.skipped += 1;
+        }
+    }
+}
+
+fn format_quoted_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [a] => format!("\"{a}\""),
+        [a, b] => format!("\"{a}\" and \"{b}\""),
+        [head @ .., last] => {
+            let head_str = head.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+            format!("{head_str}, and \"{last}\"")
         }
     }
 }
@@ -1309,47 +1329,60 @@ mod tests {
 
     #[test]
     fn clipped_psd_reports_flattened_stack_and_hidden_clipped_layers() {
-        // Ordinary non-clipped layers produce an empty report_summary.
+        // Ordinary non-clipped layers produce an empty file.import report.
         let mut ordinary = PsdBuilder::new(4, 4);
         ordinary.push_layer(LayerSpec::new("LayerA", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4))));
         ordinary.push_layer(LayerSpec::new("LayerB", 1, 1, 2, 2, PixelData::Rgba8([0, 255, 0, 255].repeat(4))));
         ordinary.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
-        let ordinary_bytes = ordinary.to_bytes().unwrap_or_default();
+        let ordinary_path = std::env::temp_dir().join(format!("anicraft-psd-ordinary-{}.psd", std::process::id()));
+        assert!(std::fs::write(&ordinary_path, ordinary.to_bytes().unwrap_or_default()).is_ok());
         let mut s_ord = Session::new(anicraft_doc::Document::default());
-        let imp_ord = super::import(&mut s_ord, std::path::Path::new("ordinary.psd"), &ordinary_bytes);
-        assert!(imp_ord.is_ok());
-        if let Ok(imp) = imp_ord {
-            assert_eq!(imp.layers.len(), 2);
-            assert!(imp.report_summary().is_empty(), "ordinary layers should not report notes: {}", imp.report_summary());
+        let res_ord = s_ord.execute("file.import", &json!({"path": ordinary_path.display().to_string(), "x": 0.0, "y": 0.0}));
+        let _ = std::fs::remove_file(&ordinary_path);
+        assert!(res_ord.is_ok());
+        if let Ok(v) = res_ord {
+            assert_eq!(v["report"], "", "ordinary layers should not report notes: {v}");
         }
 
-        // Base + visible clipped + hidden clipped + ordinary sibling:
-        // Only the flattened stack emits notes; hidden clipped layer is omitted with a notice.
+        // Named base + two visible clipped layers + hidden clipped layer + ordinary sibling
+        // tested end-to-end through file.import.
         let mut b = PsdBuilder::new(4, 4);
-        b.push_layer(LayerSpec::new("BaseShape", 0, 0, 2, 2, PixelData::Rgba8([0, 0, 255, 255].repeat(4))));
-        let mut vis_clip = LayerSpec::new("Paint", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
-        vis_clip.clipping = true;
-        b.push_layer(vis_clip);
-        let mut hid_clip = LayerSpec::new("HiddenTint", 0, 0, 2, 2, PixelData::Rgba8([0, 255, 0, 255].repeat(4)));
+        b.push_layer(LayerSpec::new("Body", 0, 0, 2, 2, PixelData::Rgba8([0, 0, 255, 255].repeat(4))));
+        let mut clip1 = LayerSpec::new("Stripes", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        clip1.clipping = true;
+        b.push_layer(clip1);
+        let mut clip2 = LayerSpec::new("Highlight", 0, 0, 2, 2, PixelData::Rgba8([255, 255, 255, 128].repeat(4)));
+        clip2.clipping = true;
+        b.push_layer(clip2);
+        let mut hid_clip = LayerSpec::new("HiddenShade", 0, 0, 2, 2, PixelData::Rgba8([0, 255, 0, 255].repeat(4)));
         hid_clip.clipping = true;
         hid_clip.visible = false;
         b.push_layer(hid_clip);
         b.push_layer(LayerSpec::new("TopSibling", 2, 2, 1, 1, PixelData::Rgba8(vec![255, 255, 0, 255])));
         b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
 
-        let bytes = b.to_bytes().unwrap_or_default();
+        let clipped_path = std::env::temp_dir().join(format!("anicraft-psd-clipped-report-{}.psd", std::process::id()));
+        assert!(std::fs::write(&clipped_path, b.to_bytes().unwrap_or_default()).is_ok());
         let mut s = Session::new(anicraft_doc::Document::default());
-        let imp = super::import(&mut s, std::path::Path::new("clipped.psd"), &bytes);
-        assert!(imp.is_ok());
-        if let Ok(imp) = imp {
-            assert_eq!(imp.layers.len(), 2, "BaseShape (flattened) + TopSibling");
-            assert_eq!(imp.layers[0].name, "BaseShape");
-            assert_eq!(imp.layers[1].name, "TopSibling");
-            let summary = imp.report_summary();
-            assert!(summary.contains("Paint"), "summary should mention flattened clipped layer: {summary}");
-            assert!(summary.contains("BaseShape"), "summary should mention base layer: {summary}");
-            assert!(summary.contains("HiddenTint"), "summary should mention omitted hidden clipped layer: {summary}");
-            assert!(!summary.contains("TopSibling"), "ordinary sibling should not be reported: {summary}");
+        let res = s.execute("file.import", &json!({"path": clipped_path.display().to_string(), "x": 0.0, "y": 0.0}));
+        let _ = std::fs::remove_file(&clipped_path);
+        assert!(res.is_ok());
+        if let Ok(v) = res {
+            let names: Vec<&str> = s.timeline().layers.iter().map(|l| l.name.as_str()).collect();
+            assert!(names.contains(&"Body"), "flattened base layer should be in timeline: {names:?}");
+            assert!(names.contains(&"TopSibling"), "ordinary sibling should be in timeline: {names:?}");
+            assert!(!names.contains(&"Stripes"), "clipped child should not be an independent timeline layer: {names:?}");
+            assert!(!names.contains(&"Highlight"), "clipped child should not be an independent timeline layer: {names:?}");
+            assert!(!names.contains(&"HiddenShade"), "hidden clipped child should not be in timeline: {names:?}");
+
+            let report = v["report"].as_str().unwrap_or("");
+            assert!(report.contains("\"Body\""), "report should identify base stack: {report}");
+            assert!(report.contains("flattened into one bitmap"), "report should state one-bitmap flattening: {report}");
+            assert!(report.contains("not independently editable"), "report should disclose loss of editability: {report}");
+            assert!(report.contains("\"Stripes\""), "report should name first clipped child: {report}");
+            assert!(report.contains("\"Highlight\""), "report should name second clipped child: {report}");
+            assert!(report.contains("Hidden clipped layer \"HiddenShade\" was omitted"), "report should disclose omitted hidden clipped artwork: {report}");
+            assert!(!report.contains("TopSibling"), "ordinary sibling should not be reported: {report}");
         }
     }
 
