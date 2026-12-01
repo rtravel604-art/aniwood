@@ -4,8 +4,11 @@ use crate::{EngineError, Result, Session};
 use anicraft_doc::{Bitmap, BitmapId, ElementKind, Paint, Shape};
 use anicraft_geom::{Affine, FillRule, Path};
 use anicraft_svg::ImportedElement;
-use craft_psd::{GrayImage, LayerNode, PsdFile, RgbaImage};
+use craft_psd::{GrayImage, LayerNode, PsdFile, RgbaImage, SectionType};
 use std::sync::Arc;
+
+/// Maximum group nesting depth traversed when importing a PSD.
+const MAX_GROUP_DEPTH: usize = 32;
 
 /// One imported PSD layer in paint order (bottom first).
 pub(crate) struct PsdLayer {
@@ -44,7 +47,7 @@ pub(crate) fn import(s: &mut Session, path: &std::path::Path, bytes: &[u8]) -> R
         return Err(EngineError::State(format!("{} has an empty canvas", path.display())));
     }
 
-    let mut collector = Collector { s, bitmaps: Vec::new(), layers: Vec::new(), skipped: 0 };
+    let mut collector = Collector { s, bitmaps: Vec::new(), layers: Vec::new(), visited_non_empty: 0, skipped: 0 };
 
     if psd.layers().is_empty() {
         let img = psd.composite_rgba8().map_err(|e| EngineError::Format(format!("{}: {e}", path.display())))?;
@@ -56,8 +59,20 @@ pub(crate) fn import(s: &mut Session, path: &std::path::Path, bytes: &[u8]) -> R
             collector.skipped += 1;
         }
     } else {
-        let tree = psd.layer_tree_max_depth(32);
+        let total_non_empty = psd
+            .layers()
+            .iter()
+            .filter(|rec| {
+                !matches!(
+                    rec.section_type(),
+                    SectionType::BoundingDivider | SectionType::OpenFolder | SectionType::ClosedFolder
+                ) && rec.rect.width() > 0
+                    && rec.rect.height() > 0
+            })
+            .count();
+        let tree = psd.layer_tree_max_depth(MAX_GROUP_DEPTH);
         collector.visit(&psd, &tree, true, 1.0);
+        collector.skipped += total_non_empty.saturating_sub(collector.visited_non_empty);
     }
 
     if collector.layers.is_empty() {
@@ -79,6 +94,7 @@ struct Collector<'a> {
     s: &'a mut Session,
     bitmaps: Vec<Arc<Bitmap>>,
     layers: Vec<PsdLayer>,
+    visited_non_empty: usize,
     skipped: usize,
 }
 
@@ -101,6 +117,7 @@ impl Collector<'_> {
                     if rw == 0 || rh == 0 {
                         continue;
                     }
+                    self.visited_non_empty += 1;
                     let Ok(mut img) = layer.rgba8() else {
                         self.skipped += 1;
                         continue;
@@ -179,7 +196,7 @@ fn apply_user_mask(img: &mut RgbaImage, mask: &GrayImage) {
 mod tests {
     use crate::Session;
     use anicraft_doc::LayerKind;
-    use craft_psd::{LayerSpec, PixelData, PsdBuilder};
+    use craft_psd::{GroupSpec, LayerSpec, PixelData, PsdBuilder};
     use serde_json::json;
 
     #[test]
@@ -238,6 +255,37 @@ mod tests {
             assert_eq!(v["elements"], 1);
             assert_eq!(v["layers"], 1);
             assert_eq!(s.doc.bitmaps.len(), 1);
+        }
+    }
+
+    #[test]
+    fn import_to_stage_reports_layers_beyond_max_group_depth() {
+        let mut b = PsdBuilder::new(8, 8);
+        b.push_layer(LayerSpec::new("Shallow", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4))));
+        for i in 0..=super::MAX_GROUP_DEPTH {
+            b.begin_group(GroupSpec::new(format!("G{i}")));
+        }
+        b.push_layer(LayerSpec::new("TooDeep", 0, 0, 2, 2, PixelData::Rgba8([0, 0, 255, 255].repeat(4))));
+        for _ in 0..=super::MAX_GROUP_DEPTH {
+            assert!(b.end_group().is_ok());
+        }
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(64)));
+        let bytes = b.to_bytes().unwrap_or_default();
+        assert!(!bytes.is_empty());
+
+        let path = std::env::temp_dir().join(format!("anicraft-psd-deep-{}.psd", std::process::id()));
+        let wrote = std::fs::write(&path, &bytes);
+        assert!(wrote.is_ok());
+
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let res = s.execute("file.import", &json!({"path": path.display().to_string()}));
+        let _ = std::fs::remove_file(&path);
+
+        assert!(res.is_ok());
+        if let Ok(v) = res {
+            assert_eq!(v["elements"], 1);
+            assert_eq!(v["skipped"]["layer"], 1);
+            assert_eq!(v["report"], "1 layer could not be imported.");
         }
     }
 }
