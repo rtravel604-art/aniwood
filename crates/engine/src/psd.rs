@@ -192,12 +192,12 @@ impl Collector<'_> {
         let has_clipped = nodes.iter().any(|n| {
             matches!(n, LayerNode::Layer { index } if psd.layers().get(*index).is_some_and(|r| r.clipping != 0))
         });
-        let mut clip_base: Option<ClipBase> = None;
+        let mut pending_clip: Option<PendingClipStack> = None;
 
         for node in nodes {
             match node {
                 LayerNode::Group { index, children, .. } => {
-                    clip_base = None;
+                    self.flush_clip_stack(&mut pending_clip, out);
                     if let Some(rec) = psd.layers().get(*index)
                         && rec.blend_mode == BlendMode::Normal
                         && rec.opacity < 255
@@ -259,24 +259,21 @@ impl Collector<'_> {
                         continue;
                     };
                     let is_clipped = layer.record.clipping != 0;
+                    if !is_clipped {
+                        self.flush_clip_stack(&mut pending_clip, out);
+                    }
                     let (rw, rh) = (layer.record.rect.width(), layer.record.rect.height());
                     if rw <= 0 || rh <= 0 {
-                        if !is_clipped {
-                            clip_base = None;
-                        }
                         continue;
                     }
                     self.admit_pixels(rw as u64, rh as u64)?;
                     let has_mask = self.admit_user_mask(layer.record, psd.header.depth)?;
                     self.visited_non_empty += 1;
-                    if is_clipped && clip_base.is_none() {
+                    if is_clipped && pending_clip.is_none() {
                         self.skipped += 1;
                         continue;
                     }
                     let Ok(mut img) = layer.rgba8() else {
-                        if !is_clipped {
-                            clip_base = None;
-                        }
                         self.skipped += 1;
                         continue;
                     };
@@ -285,40 +282,61 @@ impl Collector<'_> {
                     }
                     let own_alpha = (f32::from(layer.record.opacity) / 255.0).clamp(0.0, 1.0);
                     let visible = parent_visible && layer.record.is_visible();
-                    let effective_visible = if is_clipped {
-                        if let Some(base) = &clip_base {
-                            apply_clip_base(&mut img, base);
-                            visible && base.visible
+                    if is_clipped {
+                        if let Some(stack) = &mut pending_clip {
+                            if layer.record.is_visible() {
+                                composite_clipped_layer(&mut stack.img, &img, own_alpha);
+                            }
                         } else {
                             self.skipped += 1;
-                            continue;
                         }
-                    } else {
-                        if has_clipped {
-                            clip_base = Some(ClipBase::from_rgba(&img, layer.record.is_visible(), own_alpha));
-                        }
-                        visible
-                    };
+                        continue;
+                    }
                     let raw_name = layer.name();
                     let name: String = if raw_name.trim().is_empty() {
                         format!("Layer {}", index + 1)
                     } else {
                         raw_name.chars().take(128).collect()
                     };
-                    let alpha = (parent_alpha * own_alpha).clamp(0.0, 1.0);
-                    if let Some((bmp, psd_layer)) = build_layer(self.s, name, effective_visible, alpha, img) {
-                        self.bitmaps.push(bmp);
-                        out.push(psd_layer);
+                    if has_clipped {
+                        pending_clip = Some(PendingClipStack {
+                            name,
+                            visible,
+                            parent_alpha,
+                            base_own_alpha: own_alpha,
+                            img,
+                        });
                     } else {
-                        if !is_clipped {
-                            clip_base = None;
+                        let alpha = (parent_alpha * own_alpha).clamp(0.0, 1.0);
+                        if let Some((bmp, psd_layer)) = build_layer(self.s, name, visible, alpha, img) {
+                            self.bitmaps.push(bmp);
+                            out.push(psd_layer);
+                        } else {
+                            self.skipped += 1;
                         }
-                        self.skipped += 1;
                     }
                 }
             }
         }
+        self.flush_clip_stack(&mut pending_clip, out);
         Ok(())
+    }
+
+    fn flush_clip_stack(&mut self, pending: &mut Option<PendingClipStack>, out: &mut Vec<PsdLayer>) {
+        let Some(mut stack) = pending.take() else {
+            return;
+        };
+        if stack.base_own_alpha < 1.0 {
+            for px in stack.img.data.as_chunks_mut::<4>().0 {
+                px[3] = (f32::from(px[3]) * stack.base_own_alpha).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        if let Some((bmp, psd_layer)) = build_layer(self.s, stack.name, stack.visible, stack.parent_alpha, stack.img) {
+            self.bitmaps.push(bmp);
+            out.push(psd_layer);
+        } else {
+            self.skipped += 1;
+        }
     }
 }
 
@@ -344,56 +362,49 @@ fn build_layer(s: &mut Session, name: String, visible: bool, alpha: f32, img: Rg
     Some((Arc::new(bitmap), PsdLayer { name, visible, element }))
 }
 
-struct ClipBase {
-    left: i32,
-    top: i32,
-    width: u32,
-    height: u32,
-    alpha: Vec<u8>,
+struct PendingClipStack {
+    name: String,
     visible: bool,
-    own_alpha: f32,
+    parent_alpha: f32,
+    base_own_alpha: f32,
+    img: RgbaImage,
 }
 
-impl ClipBase {
-    fn from_rgba(img: &RgbaImage, visible: bool, own_alpha: f32) -> Self {
-        let alpha = img.data.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
-        Self {
-            left: img.left,
-            top: img.top,
-            width: img.width,
-            height: img.height,
-            alpha,
-            visible,
-            own_alpha,
+/// Composites a clipped layer (`clipping != 0`) src-over onto the clipping stack's base image
+/// while keeping the base image's alpha channel intact so base coverage/opacity applies once.
+fn composite_clipped_layer(base: &mut RgbaImage, clipped: &RgbaImage, clipped_opacity: f32) {
+    let (bw, bh) = (base.width as usize, base.height as usize);
+    let (c_left, c_top) = (i64::from(clipped.left), i64::from(clipped.top));
+    let (c_right, c_bottom) = (c_left + i64::from(clipped.width), c_top + i64::from(clipped.height));
+    let cw = clipped.width as usize;
+
+    for by in 0..bh {
+        let doc_y = i64::from(base.top) + by as i64;
+        if doc_y < c_top || doc_y >= c_bottom {
+            continue;
         }
-    }
-}
-
-fn apply_clip_base(img: &mut RgbaImage, base: &ClipBase) {
-    let (iw, ih) = (img.width as usize, img.height as usize);
-    let (b_left, b_top) = (i64::from(base.left), i64::from(base.top));
-    let (b_right, b_bottom) = (b_left + i64::from(base.width), b_top + i64::from(base.height));
-    let bw = base.width as usize;
-
-    for ly in 0..ih {
-        let doc_y = i64::from(img.top) + ly as i64;
-        for lx in 0..iw {
-            let doc_x = i64::from(img.left) + lx as i64;
-            let base_a = if doc_x >= b_left && doc_x < b_right && doc_y >= b_top && doc_y < b_bottom {
-                let bx = (doc_x - b_left) as usize;
-                let by = (doc_y - b_top) as usize;
-                let raw = base.alpha.get(by * bw + bx).copied().unwrap_or(0);
-                if base.own_alpha < 1.0 {
-                    (f32::from(raw) * base.own_alpha).round().clamp(0.0, 255.0) as u8
-                } else {
-                    raw
+        let cy = (doc_y - c_top) as usize;
+        for bx in 0..bw {
+            let doc_x = i64::from(base.left) + bx as i64;
+            if doc_x < c_left || doc_x >= c_right {
+                continue;
+            }
+            let b_idx = (by * bw + bx) * 4;
+            if base.data.get(b_idx + 3).copied().unwrap_or(0) == 0 {
+                continue;
+            }
+            let cx = (doc_x - c_left) as usize;
+            let c_idx = (cy * cw + cx) * 4;
+            let Some(src) = clipped.data.get(c_idx..c_idx + 4) else { continue };
+            let sa = (f32::from(src[3]) / 255.0) * clipped_opacity;
+            if sa <= 0.0 {
+                continue;
+            }
+            if let Some(dst) = base.data.get_mut(b_idx..b_idx + 3) {
+                for (d, s) in dst.iter_mut().zip(src.iter().take(3)) {
+                    let blended = f32::from(*s) * sa + f32::from(*d) * (1.0 - sa);
+                    *d = blended.round().clamp(0.0, 255.0) as u8;
                 }
-            } else {
-                0
-            };
-            let idx = (ly * iw + lx) * 4 + 3;
-            if let Some(a) = img.data.get_mut(idx) {
-                *a = ((u16::from(*a) * u16::from(base_a) + 127) / 255) as u8;
             }
         }
     }
@@ -1121,9 +1132,9 @@ mod tests {
         b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
 
         let rgba = render_psd_bytes(&b.to_bytes().unwrap_or_default());
-        // Base (0,0,255,128), ClippedGreen (0,255,0,128), and ClippedRed (255,0,0,128) src-over:
-        // a = 1 - (1 - 128/255)^3 ≈ 0.8765 (223), straight RGB ≈ (146, 73, 36).
-        assert_eq!(pixel(&rgba, 0, 0), [146, 73, 36, 223], "two clipped layers over 128-alpha base must match exact src-over");
+        // Base (0,0,255,128) is covered by opaque ClippedGreen then opaque ClippedRed inside the
+        // clipping stack; Base's 128 alpha is applied once to the combined result -> [255, 0, 0, 128].
+        assert_eq!(pixel(&rgba, 0, 0), [255, 0, 0, 128], "opaque top clipped red must cover lower layers at base alpha 128");
         assert_eq!(pixel(&rgba, 1, 0), [0, 0, 0, 0], "both clipped layers must be hidden where Base is transparent");
         assert_eq!(pixel(&rgba, 2, 2), [0, 0, 0, 0], "both clipped layers must be hidden outside Base rect");
 
@@ -1160,9 +1171,9 @@ mod tests {
 
         let rgba = render_psd_bytes(&b.to_bytes().unwrap_or_default());
         assert_eq!(pixel(&rgba, 0, 0), [0, 0, 0, 0], "clipped pixel outside offset base must be hidden");
-        // OffsetBase (0,0,255,128/255) + FullClipped (255,0,0,128/255) src-over:
-        // a = 1 - (1 - 128/255)^2 ≈ 0.7520 (192), straight RGB ≈ (170, 0, 85).
-        assert_eq!(pixel(&rgba, 1, 1), [170, 0, 85, 192], "clipped pixel over 128-opacity base must match exact src-over");
+        // FullClipped (opaque red) covers OffsetBase (blue, opacity 128) inside the clipping stack,
+        // and OffsetBase's 128 opacity is applied once to the combined result -> [255, 0, 0, 128].
+        assert_eq!(pixel(&rgba, 1, 1), [255, 0, 0, 128], "opaque clipped red over 128-opacity base must render pure red at alpha 128");
 
         // Hidden base layer must also hide its clipped layer.
         let mut hidden = PsdBuilder::new(4, 4);
@@ -1176,6 +1187,34 @@ mod tests {
 
         let hidden_rgba = render_psd_bytes(&hidden.to_bytes().unwrap_or_default());
         assert_eq!(pixel(&hidden_rgba, 1, 1), [0, 0, 0, 0], "hidden base must hide clipped layer");
+    }
+
+    #[test]
+    fn clipped_psd_partially_transparent_stack_matches_exact_rgba() {
+        let pixel = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 4 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        // Base (0,0) = [0,0,255,128], transparent at (1,0).
+        // Lower clipped = [0,255,0,128] (opacity 255), upper clipped = [255,0,0,128] (opacity 128).
+        // Straight-alpha src-over inside base silhouette:
+        //   after lower green (sa = 128/255): (0, 128, 127)
+        //   after upper red (sa = (128/255)^2 ≈ 0.25196): (64, 96, 95), output alpha = 128.
+        let mut b = PsdBuilder::new(4, 4);
+        b.push_layer(LayerSpec::new("Base", 0, 0, 2, 1, PixelData::Rgba8(vec![0, 0, 255, 128, 0, 0, 0, 0])));
+        let mut c1 = LayerSpec::new("ClippedGreen", 0, 0, 4, 4, PixelData::Rgba8([0, 255, 0, 128].repeat(16)));
+        c1.clipping = true;
+        b.push_layer(c1);
+        let mut c2 = LayerSpec::new("ClippedRed", 0, 0, 4, 4, PixelData::Rgba8([255, 0, 0, 128].repeat(16)));
+        c2.opacity = 128;
+        c2.clipping = true;
+        b.push_layer(c2);
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let rgba = render_psd_bytes(&b.to_bytes().unwrap_or_default());
+        assert_eq!(pixel(&rgba, 0, 0), [64, 96, 95, 128]);
+        assert_eq!(pixel(&rgba, 1, 0), [0, 0, 0, 0]);
     }
 }
 
