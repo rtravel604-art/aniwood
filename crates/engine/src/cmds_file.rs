@@ -490,9 +490,13 @@ pub(crate) fn import_to_stage(s: &mut Session, p: &Value) -> Result<Value> {
         s.editable_keyframe()?.elements.extend(els);
         (s.layer, ids, 0, None)
     } else if layers.len() == 1 && masks == 0 {
-        // One layer, named after the file, as Import to Stage always made.
-        crate::cmds_timeline::new_layer(s, &json!({"name": name}))?;
         let popped = layers.pop();
+        let layer_name = popped
+            .as_ref()
+            .and_then(|l| l.name.as_deref())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(&name);
+        crate::cmds_timeline::new_layer(s, &json!({"name": layer_name}))?;
         let l_visible = popped.as_ref().is_none_or(|l| l.visible);
         let els = elements(s, popped.map(|l| l.elements).unwrap_or_default());
         let ids: Vec<anicraft_doc::ElementId> = els.iter().map(|e| e.id).collect();

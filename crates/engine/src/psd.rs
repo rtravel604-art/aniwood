@@ -28,17 +28,19 @@ pub(crate) struct PsdImport {
     pub layers: Vec<PsdLayer>,
     pub last_bitmap: Option<u64>,
     pub skipped: usize,
+    pub notes: Vec<String>,
 }
 
 impl PsdImport {
     pub fn report_summary(&self) -> String {
-        if self.skipped == 0 {
-            String::new()
-        } else if self.skipped == 1 {
-            "1 layer could not be imported.".to_string()
-        } else {
-            format!("{} layers could not be imported.", self.skipped)
+        let mut parts = Vec::new();
+        if self.skipped == 1 {
+            parts.push("1 layer could not be imported.".to_string());
+        } else if self.skipped > 1 {
+            parts.push(format!("{} layers could not be imported.", self.skipped));
         }
+        parts.extend(self.notes.iter().cloned());
+        parts.join(" ")
     }
 }
 
@@ -62,6 +64,7 @@ fn import_with_budget(s: &mut Session, path: &std::path::Path, bytes: &[u8], bud
         bitmaps: Vec::new(),
         visited_non_empty: 0,
         skipped: 0,
+        notes: Vec::new(),
         decoded_bytes: 0,
         budget_bytes,
     };
@@ -105,6 +108,7 @@ fn import_with_budget(s: &mut Session, path: &std::path::Path, bytes: &[u8], bud
         layers,
         last_bitmap,
         skipped: collector.skipped,
+        notes: collector.notes,
     })
 }
 
@@ -151,6 +155,7 @@ struct Collector<'a> {
     bitmaps: Vec<Arc<Bitmap>>,
     visited_non_empty: usize,
     skipped: usize,
+    notes: Vec<String>,
     decoded_bytes: u64,
     budget_bytes: u64,
 }
@@ -171,6 +176,9 @@ impl Collector<'_> {
     }
 
     fn admit_user_mask(&mut self, record: &LayerRecord, depth: u16) -> Result<bool> {
+        if user_mask_is_disabled(record) {
+            return Ok(false);
+        }
         let Some(res) = user_mask_bytes(record, depth) else {
             return Ok(false);
         };
@@ -207,12 +215,7 @@ impl Collector<'_> {
                         let mut group_layers = Vec::new();
                         self.visit(psd, children, true, 1.0, &mut group_layers)?;
                         if !group_layers.is_empty() {
-                            let raw_name = rec.name();
-                            let name: String = if raw_name.trim().is_empty() {
-                                format!("Group {}", index + 1)
-                            } else {
-                                raw_name.chars().take(128).collect()
-                            };
+                            let name = display_name(&rec.name(), "Group", *index);
                             let member_layers: Vec<Arc<anicraft_doc::Layer>> = group_layers
                                 .into_iter()
                                 .rev()
@@ -248,7 +251,16 @@ impl Collector<'_> {
                         }
                     } else {
                         let (vis, alpha) = match psd.layers().get(*index) {
-                            Some(rec) => (parent_visible && rec.is_visible(), parent_alpha * (f32::from(rec.opacity) / 255.0)),
+                            Some(rec) => {
+                                if !matches!(rec.blend_mode, BlendMode::Normal | BlendMode::PassThrough) {
+                                    let name = display_name(&rec.name(), "Group", *index);
+                                    self.notes.push(format!(
+                                        "Group '{}' uses unsupported blend mode {:?}; imported as Normal.",
+                                        name, rec.blend_mode
+                                    ));
+                                }
+                                (parent_visible && rec.is_visible(), parent_alpha * (f32::from(rec.opacity) / 255.0))
+                            }
                             None => (parent_visible, parent_alpha),
                         };
                         self.visit(psd, children, vis, alpha, out)?;
@@ -273,12 +285,21 @@ impl Collector<'_> {
                         self.skipped += 1;
                         continue;
                     }
+                    let name = display_name(&layer.name(), "Layer", *index);
                     let Ok(mut img) = layer.rgba8() else {
                         self.skipped += 1;
                         continue;
                     };
-                    if has_mask && let Some(Ok(mask)) = layer.user_mask() {
-                        apply_user_mask(&mut img, &mask, user_mask_is_relative(layer.record));
+                    if has_mask {
+                        match layer.user_mask() {
+                            Some(Ok(mask)) => apply_user_mask(&mut img, &mask, user_mask_is_relative(layer.record)),
+                            Some(Err(err)) => {
+                                self.skipped += 1;
+                                self.notes.push(format!("Skipped layer '{name}': failed to decode user mask ({err})."));
+                                continue;
+                            }
+                            None => {}
+                        }
                     }
                     let own_alpha = (f32::from(layer.record.opacity) / 255.0).clamp(0.0, 1.0);
                     let visible = parent_visible && layer.record.is_visible();
@@ -286,18 +307,15 @@ impl Collector<'_> {
                         if let Some(stack) = &mut pending_clip {
                             if layer.record.is_visible() {
                                 composite_clipped_layer(&mut stack.img, &img, own_alpha);
+                                stack.clipped_names.push(name);
+                            } else {
+                                stack.hidden_clipped.push(name);
                             }
                         } else {
                             self.skipped += 1;
                         }
                         continue;
                     }
-                    let raw_name = layer.name();
-                    let name: String = if raw_name.trim().is_empty() {
-                        format!("Layer {}", index + 1)
-                    } else {
-                        raw_name.chars().take(128).collect()
-                    };
                     if has_clipped {
                         pending_clip = Some(PendingClipStack {
                             name,
@@ -305,6 +323,8 @@ impl Collector<'_> {
                             parent_alpha,
                             base_own_alpha: own_alpha,
                             img,
+                            clipped_names: Vec::new(),
+                            hidden_clipped: Vec::new(),
                         });
                     } else {
                         let alpha = (parent_alpha * own_alpha).clamp(0.0, 1.0);
@@ -331,12 +351,40 @@ impl Collector<'_> {
                 px[3] = (f32::from(px[3]) * stack.base_own_alpha).round().clamp(0.0, 255.0) as u8;
             }
         }
+        if !stack.clipped_names.is_empty() {
+            let noun = if stack.clipped_names.len() == 1 { "layer" } else { "layers" };
+            self.notes.push(format!(
+                "Flattened {} clipped {} ({}) into '{}'.",
+                stack.clipped_names.len(),
+                noun,
+                stack.clipped_names.join(", "),
+                stack.name
+            ));
+        }
+        if !stack.hidden_clipped.is_empty() {
+            let noun = if stack.hidden_clipped.len() == 1 { "layer" } else { "layers" };
+            self.notes.push(format!(
+                "Omitted {} hidden clipped {} ({}) from '{}'.",
+                stack.hidden_clipped.len(),
+                noun,
+                stack.hidden_clipped.join(", "),
+                stack.name
+            ));
+        }
         if let Some((bmp, psd_layer)) = build_layer(self.s, stack.name, stack.visible, stack.parent_alpha, stack.img) {
             self.bitmaps.push(bmp);
             out.push(psd_layer);
         } else {
             self.skipped += 1;
         }
+    }
+}
+
+fn display_name(raw_name: &str, fallback_prefix: &str, index: usize) -> String {
+    if raw_name.trim().is_empty() {
+        format!("{fallback_prefix} {}", index + 1)
+    } else {
+        raw_name.chars().take(128).collect()
     }
 }
 
@@ -368,27 +416,32 @@ struct PendingClipStack {
     parent_alpha: f32,
     base_own_alpha: f32,
     img: RgbaImage,
+    clipped_names: Vec<String>,
+    hidden_clipped: Vec<String>,
 }
 
 /// Composites a clipped layer (`clipping != 0`) src-over onto the clipping stack's base image
 /// while keeping the base image's alpha channel intact so base coverage/opacity applies once.
 fn composite_clipped_layer(base: &mut RgbaImage, clipped: &RgbaImage, clipped_opacity: f32) {
     let (bw, bh) = (base.width as usize, base.height as usize);
+    let (b_left, b_top) = (i64::from(base.left), i64::from(base.top));
     let (c_left, c_top) = (i64::from(clipped.left), i64::from(clipped.top));
     let (c_right, c_bottom) = (c_left + i64::from(clipped.width), c_top + i64::from(clipped.height));
     let cw = clipped.width as usize;
 
-    for by in 0..bh {
-        let doc_y = i64::from(base.top) + by as i64;
-        if doc_y < c_top || doc_y >= c_bottom {
-            continue;
-        }
+    let y_start = (c_top - b_top).max(0).min(bh as i64) as usize;
+    let y_end = (c_bottom - b_top).max(0).min(bh as i64) as usize;
+    let x_start = (c_left - b_left).max(0).min(bw as i64) as usize;
+    let x_end = (c_right - b_left).max(0).min(bw as i64) as usize;
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+
+    for by in y_start..y_end {
+        let doc_y = b_top + by as i64;
         let cy = (doc_y - c_top) as usize;
-        for bx in 0..bw {
-            let doc_x = i64::from(base.left) + bx as i64;
-            if doc_x < c_left || doc_x >= c_right {
-                continue;
-            }
+        for bx in x_start..x_end {
+            let doc_x = b_left + bx as i64;
             let b_idx = (by * bw + bx) * 4;
             if base.data.get(b_idx + 3).copied().unwrap_or(0) == 0 {
                 continue;
@@ -410,18 +463,23 @@ fn composite_clipped_layer(base: &mut RgbaImage, clipped: &RgbaImage, clipped_op
     }
 }
 
-fn user_mask_is_relative(record: &LayerRecord) -> bool {
-    let Some(m) = record.layer_mask() else {
-        return false;
-    };
-    let flags = if record.channel(CHANNEL_REAL_USER_MASK).is_some() {
-        m.real.map_or(m.flags, |r| r.flags)
+fn selected_user_mask_flags(record: &LayerRecord) -> Option<u8> {
+    let m = record.layer_mask()?;
+    if record.channel(CHANNEL_REAL_USER_MASK).is_some() {
+        Some(m.real.map_or(m.flags, |r| r.flags))
     } else if record.channel(CHANNEL_USER_MASK).is_some() {
-        m.flags
+        Some(m.flags)
     } else {
-        return false;
-    };
-    flags & LayerMask::FLAG_RELATIVE != 0
+        None
+    }
+}
+
+fn user_mask_is_relative(record: &LayerRecord) -> bool {
+    selected_user_mask_flags(record).is_some_and(|flags| flags & LayerMask::FLAG_RELATIVE != 0)
+}
+
+fn user_mask_is_disabled(record: &LayerRecord) -> bool {
+    selected_user_mask_flags(record).is_some_and(|flags| flags & LayerMask::FLAG_DISABLED != 0)
 }
 
 fn apply_user_mask(img: &mut RgbaImage, mask: &GrayImage, relative: bool) {
@@ -1215,6 +1273,259 @@ mod tests {
         let rgba = render_psd_bytes(&b.to_bytes().unwrap_or_default());
         assert_eq!(pixel(&rgba, 0, 0), [64, 96, 95, 128]);
         assert_eq!(pixel(&rgba, 1, 0), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn clipped_psd_horizontal_non_overlap_partial_and_contained_layers() {
+        let pixel = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 4 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        // Base at (1, 0) 2x2 opaque blue; clipped layers:
+        // - Disjoint left at (0, 0) 1x2 opaque yellow (no horizontal overlap)
+        // - Partial overlap at (2, 0) 2x2 opaque red (overlaps x=2 only)
+        // - Contained at (1, 1) 1x1 opaque green (fully inside base)
+        let mut b = PsdBuilder::new(4, 4);
+        b.push_layer(LayerSpec::new("Base", 1, 0, 2, 2, PixelData::Rgba8([0, 0, 255, 255].repeat(4))));
+        let mut disjoint = LayerSpec::new("Disjoint", 0, 0, 1, 2, PixelData::Rgba8([255, 255, 0, 255].repeat(2)));
+        disjoint.clipping = true;
+        b.push_layer(disjoint);
+        let mut partial = LayerSpec::new("Partial", 2, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        partial.clipping = true;
+        b.push_layer(partial);
+        let mut contained = LayerSpec::new("Contained", 1, 1, 1, 1, PixelData::Rgba8(vec![0, 255, 0, 255]));
+        contained.clipping = true;
+        b.push_layer(contained);
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let rgba = render_psd_bytes(&b.to_bytes().unwrap_or_default());
+        assert_eq!(pixel(&rgba, 0, 0), [0, 0, 0, 0], "disjoint clipped layer must not appear");
+        assert_eq!(pixel(&rgba, 1, 0), [0, 0, 255, 255], "uncovered base pixel stays blue");
+        assert_eq!(pixel(&rgba, 2, 0), [255, 0, 0, 255], "partially overlapping clipped red covers (2,0)");
+        assert_eq!(pixel(&rgba, 3, 0), [0, 0, 0, 0], "clipped red outside base rect stays hidden");
+        assert_eq!(pixel(&rgba, 1, 1), [0, 255, 0, 255], "contained clipped green covers (1,1)");
+    }
+
+    #[test]
+    fn clipped_psd_reports_flattened_stack_and_hidden_clipped_layers() {
+        // Ordinary non-clipped layers produce an empty report_summary.
+        let mut ordinary = PsdBuilder::new(4, 4);
+        ordinary.push_layer(LayerSpec::new("LayerA", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4))));
+        ordinary.push_layer(LayerSpec::new("LayerB", 1, 1, 2, 2, PixelData::Rgba8([0, 255, 0, 255].repeat(4))));
+        ordinary.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let ordinary_bytes = ordinary.to_bytes().unwrap_or_default();
+        let mut s_ord = Session::new(anicraft_doc::Document::default());
+        let imp_ord = super::import(&mut s_ord, std::path::Path::new("ordinary.psd"), &ordinary_bytes);
+        assert!(imp_ord.is_ok());
+        if let Ok(imp) = imp_ord {
+            assert_eq!(imp.layers.len(), 2);
+            assert!(imp.report_summary().is_empty(), "ordinary layers should not report notes: {}", imp.report_summary());
+        }
+
+        // Base + visible clipped + hidden clipped + ordinary sibling:
+        // Only the flattened stack emits notes; hidden clipped layer is omitted with a notice.
+        let mut b = PsdBuilder::new(4, 4);
+        b.push_layer(LayerSpec::new("BaseShape", 0, 0, 2, 2, PixelData::Rgba8([0, 0, 255, 255].repeat(4))));
+        let mut vis_clip = LayerSpec::new("Paint", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        vis_clip.clipping = true;
+        b.push_layer(vis_clip);
+        let mut hid_clip = LayerSpec::new("HiddenTint", 0, 0, 2, 2, PixelData::Rgba8([0, 255, 0, 255].repeat(4)));
+        hid_clip.clipping = true;
+        hid_clip.visible = false;
+        b.push_layer(hid_clip);
+        b.push_layer(LayerSpec::new("TopSibling", 2, 2, 1, 1, PixelData::Rgba8(vec![255, 255, 0, 255])));
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let bytes = b.to_bytes().unwrap_or_default();
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let imp = super::import(&mut s, std::path::Path::new("clipped.psd"), &bytes);
+        assert!(imp.is_ok());
+        if let Ok(imp) = imp {
+            assert_eq!(imp.layers.len(), 2, "BaseShape (flattened) + TopSibling");
+            assert_eq!(imp.layers[0].name, "BaseShape");
+            assert_eq!(imp.layers[1].name, "TopSibling");
+            let summary = imp.report_summary();
+            assert!(summary.contains("Paint"), "summary should mention flattened clipped layer: {summary}");
+            assert!(summary.contains("BaseShape"), "summary should mention base layer: {summary}");
+            assert!(summary.contains("HiddenTint"), "summary should mention omitted hidden clipped layer: {summary}");
+            assert!(!summary.contains("TopSibling"), "ordinary sibling should not be reported: {summary}");
+        }
+    }
+
+    #[test]
+    fn disabled_user_mask_is_ignored_while_enabled_mask_applies() {
+        let pixel = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 4 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        // Disabled standard user mask (-2) must not hide pixels.
+        let mut dis = PsdBuilder::new(4, 4);
+        let mut dis_layer = LayerSpec::new("DisabledMask", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        dis_layer.mask = Some(MaskSpec {
+            rect: craft_psd::Rect { top: 0, left: 0, bottom: 2, right: 2 },
+            data: vec![0; 4],
+            default_color: 0,
+            disabled: true,
+        });
+        dis.push_layer(dis_layer);
+        dis.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let rgba_dis = render_psd_bytes(&dis.to_bytes().unwrap_or_default());
+        assert_eq!(pixel(&rgba_dis, 0, 0), [255, 0, 0, 255], "disabled standard user mask must be ignored");
+
+        // Enabled user mask with identical black data hides the layer.
+        let mut en = PsdBuilder::new(4, 4);
+        let mut en_layer = LayerSpec::new("EnabledMask", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        en_layer.mask = Some(MaskSpec {
+            rect: craft_psd::Rect { top: 0, left: 0, bottom: 2, right: 2 },
+            data: vec![0; 4],
+            default_color: 0,
+            disabled: false,
+        });
+        en.push_layer(en_layer);
+        en.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let rgba_en = render_psd_bytes(&en.to_bytes().unwrap_or_default());
+        assert_eq!(pixel(&rgba_en, 0, 0), [0, 0, 0, 0], "enabled black user mask must hide pixels");
+
+        // Real user mask (-3) disabled flag also disables the mask.
+        let mut real_dis = PsdBuilder::new(4, 4);
+        let mut real_layer = LayerSpec::new("DisabledReal", 0, 0, 2, 2, PixelData::Rgba8([0, 255, 0, 255].repeat(4)));
+        real_layer.mask = Some(MaskSpec {
+            rect: craft_psd::Rect { top: 0, left: 0, bottom: 2, right: 2 },
+            data: vec![0; 4],
+            default_color: 0,
+            disabled: false,
+        });
+        real_dis.push_layer(real_layer);
+        real_dis.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let built = real_dis.build();
+        assert!(built.is_ok());
+        if let Ok(mut psd_real) = built {
+            if let Some(rec) = psd_real.layers_mut().get_mut(0) {
+                for ch in &mut rec.channels {
+                    if ch.id == super::CHANNEL_USER_MASK {
+                        ch.id = super::CHANNEL_REAL_USER_MASK;
+                    }
+                }
+                if let MaskData::Mask(m) = &mut rec.mask {
+                    m.real = Some(craft_psd::RealMask {
+                        flags: super::LayerMask::FLAG_DISABLED,
+                        background: 0,
+                        rect: craft_psd::Rect { top: 0, left: 0, bottom: 2, right: 2 },
+                    });
+                }
+            }
+            let rgba_real = render_psd_bytes(&psd_real.to_bytes().unwrap_or_default());
+            assert_eq!(pixel(&rgba_real, 0, 0), [0, 255, 0, 255], "disabled real user mask (-3) must be ignored");
+        }
+    }
+
+    #[test]
+    fn corrupt_user_mask_skips_layer_and_reports_diagnostic() {
+        let mut b = PsdBuilder::new(4, 4);
+        b.push_layer(LayerSpec::new("Good", 0, 0, 2, 2, PixelData::Rgba8([0, 255, 0, 255].repeat(4))));
+        let mut bad = LayerSpec::new("CorruptMaskLayer", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        bad.mask = Some(MaskSpec {
+            rect: craft_psd::Rect { top: 0, left: 0, bottom: 2, right: 2 },
+            data: vec![255; 4],
+            default_color: 0,
+            disabled: false,
+        });
+        b.push_layer(bad);
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let built = b.build();
+        assert!(built.is_ok());
+        let Ok(mut psd) = built else {
+            return;
+        };
+        if let Some(rec) = psd.layers_mut().get_mut(1) {
+            for ch in &mut rec.channels {
+                if ch.id == super::CHANNEL_USER_MASK {
+                    ch.compression = Some(craft_psd::Compression::Rle);
+                    ch.data = vec![0xFF];
+                }
+            }
+        }
+
+        let bytes = psd.to_bytes().unwrap_or_default();
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let res = super::import(&mut s, std::path::Path::new("corrupt_mask.psd"), &bytes);
+        assert!(res.is_ok());
+        if let Ok(imp) = res {
+            assert_eq!(imp.layers.len(), 1);
+            assert_eq!(imp.layers[0].name, "Good");
+            assert_eq!(imp.skipped, 1);
+            let summary = imp.report_summary();
+            assert!(summary.contains("1 layer could not be imported."), "unexpected summary: {summary}");
+            assert!(summary.contains("CorruptMaskLayer"), "summary should name skipped layer: {summary}");
+        }
+    }
+
+    #[test]
+    fn non_normal_group_blend_mode_reports_unsupported_diagnostic() {
+        let mut b = PsdBuilder::new(4, 4);
+        b.begin_group(GroupSpec {
+            name: "MultiplyGroup".into(),
+            opacity: 128,
+            blend_mode: super::BlendMode::Multiply,
+            visible: true,
+            open: true,
+        });
+        b.push_layer(LayerSpec::new("Child", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4))));
+        assert!(b.end_group().is_ok());
+        b.begin_group(GroupSpec {
+            name: "NormalGroup".into(),
+            opacity: 128,
+            blend_mode: super::BlendMode::Normal,
+            visible: true,
+            open: true,
+        });
+        b.push_layer(LayerSpec::new("NormalChild", 2, 2, 2, 2, PixelData::Rgba8([0, 255, 0, 255].repeat(4))));
+        assert!(b.end_group().is_ok());
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let bytes = b.to_bytes().unwrap_or_default();
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let res = super::import(&mut s, std::path::Path::new("group_blend.psd"), &bytes);
+        assert!(res.is_ok());
+        if let Ok(imp) = res {
+            assert_eq!(imp.layers.len(), 2);
+            let summary = imp.report_summary();
+            assert!(summary.contains("MultiplyGroup"), "summary should name non-Normal group: {summary}");
+            assert!(summary.contains("Multiply"), "summary should mention unsupported blend mode: {summary}");
+            assert!(!summary.contains("NormalGroup"), "Normal group should not be reported: {summary}");
+        }
+    }
+
+    #[test]
+    fn single_layer_psd_uses_psd_layer_name_with_filename_fallback() {
+        let mut b = PsdBuilder::new(4, 4);
+        b.push_layer(LayerSpec::new("HeroArt", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4))));
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let named_bytes = b.to_bytes().unwrap_or_default();
+
+        let named_path = std::env::temp_dir().join(format!("ignored_filename_{}.psd", std::process::id()));
+        assert!(std::fs::write(&named_path, &named_bytes).is_ok());
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let res = s.execute("file.import", &json!({"path": named_path.display().to_string(), "x": 0.0, "y": 0.0}));
+        let _ = std::fs::remove_file(&named_path);
+        assert!(res.is_ok());
+        assert!(s.timeline().layers.iter().any(|l| l.name == "HeroArt"), "single-layer PSD should keep its PSD layer name");
+
+        // Flattened PSD (no layer records) falls back to the filename stem.
+        let mut flat = PsdBuilder::new(4, 4);
+        flat.composite(PixelData::Rgba8([0, 255, 0, 255].repeat(16)));
+        let flat_bytes = flat.to_bytes().unwrap_or_default();
+        let flat_stem = format!("flat_canvas_{}", std::process::id());
+        let flat_path = std::env::temp_dir().join(format!("{flat_stem}.psd"));
+        assert!(std::fs::write(&flat_path, &flat_bytes).is_ok());
+        let mut s_flat = Session::new(anicraft_doc::Document::default());
+        let res_flat = s_flat.execute("file.import", &json!({"path": flat_path.display().to_string(), "x": 0.0, "y": 0.0}));
+        let _ = std::fs::remove_file(&flat_path);
+        assert!(res_flat.is_ok());
+        assert!(s_flat.timeline().layers.iter().any(|l| l.name == flat_stem), "flattened PSD should fall back to filename stem");
     }
 }
 
