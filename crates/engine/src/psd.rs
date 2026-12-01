@@ -4,7 +4,8 @@ use crate::{EngineError, Result, Session};
 use anicraft_doc::{Bitmap, BitmapId, ElementKind, Paint, Shape};
 use anicraft_geom::{Affine, FillRule, Path};
 use anicraft_svg::ImportedElement;
-use craft_psd::{GrayImage, LayerNode, PsdFile, RgbaImage, SectionType};
+use craft_psd::layer::{CHANNEL_REAL_USER_MASK, CHANNEL_USER_MASK};
+use craft_psd::{GrayImage, LayerNode, LayerRecord, PsdFile, RgbaImage, SectionType};
 use std::sync::Arc;
 
 /// Maximum group nesting depth traversed when importing a PSD.
@@ -111,6 +112,24 @@ fn layer_rgba_bytes(width: u64, height: u64) -> Option<u64> {
     width.checked_mul(height)?.checked_mul(4)
 }
 
+/// Estimated decoded 8-bit `GrayImage` byte size for the user mask channel that `Layer::user_mask`
+/// selects (`CHANNEL_REAL_USER_MASK` if present, else `CHANNEL_USER_MASK`).
+fn user_mask_bytes(record: &LayerRecord) -> Option<std::result::Result<u64, ()>> {
+    let id = if record.channel(CHANNEL_REAL_USER_MASK).is_some() {
+        CHANNEL_REAL_USER_MASK
+    } else if record.channel(CHANNEL_USER_MASK).is_some() {
+        CHANNEL_USER_MASK
+    } else {
+        return None;
+    };
+    let rect = record.channel_rect(id);
+    let (mw, mh) = (rect.width(), rect.height());
+    if mw <= 0 || mh <= 0 {
+        return Some(Ok(0));
+    }
+    Some((mw as u64).checked_mul(mh as u64).ok_or(()))
+}
+
 struct Collector<'a> {
     s: &'a mut Session,
     path: &'a std::path::Path,
@@ -123,14 +142,27 @@ struct Collector<'a> {
 }
 
 impl Collector<'_> {
-    fn admit_pixels(&mut self, width: u64, height: u64) -> Result<()> {
-        let layer_bytes = layer_rgba_bytes(width, height).ok_or_else(|| self.budget_error())?;
-        let next_total = self.decoded_bytes.checked_add(layer_bytes).ok_or_else(|| self.budget_error())?;
+    fn admit_bytes(&mut self, bytes: u64) -> Result<()> {
+        let next_total = self.decoded_bytes.checked_add(bytes).ok_or_else(|| self.budget_error())?;
         if next_total > self.budget_bytes {
             return Err(self.budget_error());
         }
         self.decoded_bytes = next_total;
         Ok(())
+    }
+
+    fn admit_pixels(&mut self, width: u64, height: u64) -> Result<()> {
+        let layer_bytes = layer_rgba_bytes(width, height).ok_or_else(|| self.budget_error())?;
+        self.admit_bytes(layer_bytes)
+    }
+
+    fn admit_user_mask(&mut self, record: &LayerRecord) -> Result<bool> {
+        let Some(res) = user_mask_bytes(record) else {
+            return Ok(false);
+        };
+        let mask_bytes = res.map_err(|()| self.budget_error())?;
+        self.admit_bytes(mask_bytes)?;
+        Ok(true)
     }
 
     fn budget_error(&self) -> EngineError {
@@ -161,12 +193,13 @@ impl Collector<'_> {
                         continue;
                     }
                     self.admit_pixels(rw as u64, rh as u64)?;
+                    let has_mask = self.admit_user_mask(layer.record)?;
                     self.visited_non_empty += 1;
                     let Ok(mut img) = layer.rgba8() else {
                         self.skipped += 1;
                         continue;
                     };
-                    if let Some(Ok(mask)) = layer.user_mask() {
+                    if has_mask && let Some(Ok(mask)) = layer.user_mask() {
                         apply_user_mask(&mut img, &mask);
                     }
                     let raw_name = layer.name();
@@ -241,7 +274,7 @@ fn apply_user_mask(img: &mut RgbaImage, mask: &GrayImage) {
 mod tests {
     use crate::Session;
     use anicraft_doc::LayerKind;
-    use craft_psd::{GroupSpec, LayerSpec, PixelData, PsdBuilder};
+    use craft_psd::{GroupSpec, LayerSpec, MaskData, MaskSpec, PixelData, PsdBuilder};
     use serde_json::json;
 
     #[test]
@@ -380,6 +413,95 @@ mod tests {
         assert!(!bytes.is_empty());
 
         let path = std::env::temp_dir().join(format!("anicraft-psd-budget-{}.psd", std::process::id()));
+        let wrote = std::fs::write(&path, &bytes);
+        assert!(wrote.is_ok());
+
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let before_layers = s.timeline().layers.len();
+        let before_bitmaps = s.doc.bitmaps.len();
+        let res = s.execute("file.import", &json!({"path": path.display().to_string()}));
+        let _ = std::fs::remove_file(&path);
+
+        assert!(matches!(res, Err(crate::EngineError::Format(ref m)) if m.contains("512 MiB decoded pixel budget")));
+        assert_eq!(s.timeline().layers.len(), before_layers);
+        assert_eq!(s.doc.bitmaps.len(), before_bitmaps);
+    }
+
+    #[test]
+    fn import_with_budget_counts_real_and_standard_user_mask_channels() {
+        let mut b = PsdBuilder::new(4, 4);
+        let mut layer = LayerSpec::new("Masked", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        layer.mask = Some(MaskSpec {
+            rect: craft_psd::Rect { top: 0, left: 0, bottom: 2, right: 2 },
+            data: vec![128, 128, 128, 128],
+            default_color: 255,
+            disabled: false,
+        });
+        b.push_layer(layer);
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let bytes = b.to_bytes().unwrap_or_default();
+        assert!(!bytes.is_empty());
+
+        let path = std::path::Path::new("masked-budget.psd");
+        // 2x2 RGBA (16 bytes) + 2x2 GrayImage user mask (4 bytes) = 20 bytes total.
+        let mut ok_session = Session::new(anicraft_doc::Document::default());
+        assert!(super::import_with_budget(&mut ok_session, path, &bytes, 20).is_ok());
+        assert_eq!(ok_session.doc.bitmaps.len(), 1);
+
+        // 19 bytes admits the 16-byte layer but rejects the 4-byte user mask.
+        let mut err_session = Session::new(anicraft_doc::Document::default());
+        let before_layers = err_session.timeline().layers.len();
+        let err_res = super::import_with_budget(&mut err_session, path, &bytes, 19);
+        assert!(matches!(err_res, Err(crate::EngineError::Format(ref m)) if m.contains("decoded pixel budget")));
+        assert_eq!(err_session.doc.bitmaps.len(), 0);
+        assert_eq!(err_session.timeline().layers.len(), before_layers);
+
+        // When CHANNEL_REAL_USER_MASK (-3) is also present, user_mask_bytes must select it over -2.
+        let built = b.build();
+        assert!(built.is_ok());
+        if let Ok(mut psd) = built {
+            if let Some(rec) = psd.layers_mut().get_mut(0) {
+                rec.channels.push(craft_psd::ChannelData::new(super::CHANNEL_REAL_USER_MASK, Some(craft_psd::Compression::Raw), vec![255; 4]));
+                if let MaskData::Mask(m) = &mut rec.mask {
+                    m.real = Some(craft_psd::RealMask {
+                        flags: 0,
+                        background: 0,
+                        rect: craft_psd::Rect { top: 0, left: 0, bottom: 10, right: 10 },
+                    });
+                }
+            }
+            assert_eq!(psd.layers().first().and_then(super::user_mask_bytes), Some(Ok(100)));
+        }
+    }
+
+    #[test]
+    fn import_to_stage_rejects_oversized_user_mask_before_decoding_and_leaves_stage_clean() {
+        let mut b = PsdBuilder::new(4, 4);
+        let mut layer = LayerSpec::new("SmallWithHugeMask", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        layer.mask = Some(MaskSpec {
+            rect: craft_psd::Rect { top: 0, left: 0, bottom: 2, right: 2 },
+            data: vec![255; 4],
+            default_color: 255,
+            disabled: false,
+        });
+        b.push_layer(layer);
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let built = b.build();
+        assert!(built.is_ok());
+        let Ok(mut psd) = built else {
+            return;
+        };
+        // Set the mask's stored rect to 25000x25000 (~596 MiB > 512 MiB) without changing the
+        // 2x2 channel payload: layer.user_mask() is never reached because admit_user_mask rejects first.
+        if let Some(rec) = psd.layers_mut().get_mut(0)
+            && let MaskData::Mask(m) = &mut rec.mask
+        {
+            m.rect = craft_psd::Rect { top: 0, left: 0, bottom: 25000, right: 25000 };
+        }
+        let bytes = psd.to_bytes().unwrap_or_default();
+        assert!(!bytes.is_empty());
+
+        let path = std::env::temp_dir().join(format!("anicraft-psd-huge-mask-{}.psd", std::process::id()));
         let wrote = std::fs::write(&path, &bytes);
         assert!(wrote.is_ok());
 
