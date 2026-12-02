@@ -541,6 +541,7 @@ fn build_layer(s: &mut Session, name: String, visible: bool, alpha: f32, img: Rg
         fill_rule: FillRule::NonZero,
         merge: false,
         warp: None,
+        primitive: None,
     };
     let element = ImportedElement {
         name: name.clone(),
@@ -1132,6 +1133,7 @@ mod tests {
                 fill_rule: anicraft_geom::FillRule::NonZero,
                 merge: false,
                 warp: None,
+                primitive: None,
             }),
         });
         assert!(s.editable_keyframe().is_ok());
