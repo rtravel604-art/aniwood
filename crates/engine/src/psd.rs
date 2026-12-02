@@ -70,7 +70,9 @@ fn import_with_budget(s: &mut Session, path: &std::path::Path, bytes: &[u8], bud
     };
 
     if psd.layers().is_empty() {
-        collector.admit_pixels(u64::from(doc_w), u64::from(doc_h))?;
+        let composite_bytes = composite_decode_bytes(u64::from(doc_w), u64::from(doc_h), psd.header.depth, psd.header.channels)
+            .ok_or_else(|| collector.budget_error())?;
+        collector.admit_bytes(composite_bytes)?;
         let img = psd.composite_rgba8().map_err(|e| EngineError::Format(format!("{}: {e}", path.display())))?;
         let name: String = path.file_stem().map_or_else(|| "Background".into(), |n| n.to_string_lossy().chars().take(128).collect());
         if let Some((bmp, layer)) = build_layer(collector.s, name, true, 1.0, img) {
@@ -116,6 +118,32 @@ fn layer_rgba_bytes(width: u64, height: u64) -> Option<u64> {
     width.checked_mul(height)?.checked_mul(4)
 }
 
+fn native_plane_bytes(w: u64, h: u64, depth: u16) -> Option<u64> {
+    let pixels = w.checked_mul(h)?;
+    match depth {
+        1 => w.div_ceil(8).checked_mul(h),
+        8 => Some(pixels),
+        16 => pixels.checked_mul(2),
+        32 => pixels.checked_mul(4),
+        _ => None,
+    }
+}
+
+/// Peak decoded byte size held simultaneously by `PsdFile::composite_rgba8`:
+/// all `channels` native planes at `depth`, converted 8-bit planes (when `depth != 8`),
+/// plus the 8-bit RGBA output buffer.
+fn composite_decode_bytes(width: u64, height: u64, depth: u16, channels: u16) -> Option<u64> {
+    let native_plane = native_plane_bytes(width, height, depth)?;
+    let native_bytes = native_plane.checked_mul(u64::from(channels))?;
+    let conversion_bytes = if depth == 8 {
+        0
+    } else {
+        width.checked_mul(height)?.checked_mul(u64::from(channels))?
+    };
+    let output_bytes = layer_rgba_bytes(width, height)?;
+    native_bytes.checked_add(conversion_bytes)?.checked_add(output_bytes)
+}
+
 /// Peak decoded byte size held simultaneously by `Layer::user_mask`: the native channel plane at
 /// `depth` (`ceil(w/8) * h` for 1-bit; `w * h * bytes_per_sample` for 8/16/32-bit) plus the
 /// converted 8-bit `GrayImage` buffer (`w * h`).
@@ -136,14 +164,7 @@ fn user_mask_bytes(record: &LayerRecord, depth: u16) -> Option<std::result::Resu
     let Some(gray_bytes) = w.checked_mul(h) else {
         return Some(Err(()));
     };
-    let native_bytes = match depth {
-        1 => w.div_ceil(8).checked_mul(h),
-        8 => Some(gray_bytes),
-        16 => gray_bytes.checked_mul(2),
-        32 => gray_bytes.checked_mul(4),
-        _ => None,
-    };
-    let Some(native_bytes) = native_bytes else {
+    let Some(native_bytes) = native_plane_bytes(w, h, depth) else {
         return Some(Err(()));
     };
     Some(native_bytes.checked_add(gray_bytes).ok_or(()))
@@ -1684,6 +1705,31 @@ mod tests {
         if let Ok(v) = res {
             assert_eq!(v["report"], "", "unmasked group should produce no note: {v}");
         }
+    }
+
+    #[test]
+    fn composite_budget_includes_native_and_conversion_planes() {
+        // 8192x8192 32-bit RGBA: 1 GiB native + 256 MiB converted + 256 MiB RGBA8 = 1.5 GiB > 512 MiB.
+        let big = super::composite_decode_bytes(8192, 8192, 32, 4);
+        assert_eq!(big, Some(1_610_612_736));
+        assert!(big.is_some_and(|b| b > super::MAX_DECODED_PSD_BYTES));
+        assert_eq!(super::composite_decode_bytes(u64::from(u32::MAX), u64::from(u32::MAX), 32, 4), None);
+
+        // 4x4 16-bit flattened PSD: output is 64 B, native is 128 B, converted is 64 B (256 B total).
+        let mut b = PsdBuilder::new(4, 4).depth(16);
+        b.composite(PixelData::Rgba16(vec![65535; 4 * 4 * 4]));
+        let bytes = b.to_bytes().unwrap_or_default();
+
+        // Budget that fits the 64 B RGBA8 output alone (128 B) must reject before decoding.
+        let mut s_small = Session::new(anicraft_doc::Document::default());
+        let err = super::import_with_budget(&mut s_small, std::path::Path::new("flat16.psd"), &bytes, 128);
+        assert!(err.is_err(), "flattened 16-bit PSD whose native planes exceed budget must be rejected");
+        assert!(s_small.doc.bitmaps.is_empty(), "rejected composite import must not leave bitmaps behind");
+
+        // Budget that covers native + conversion + output (256 B) succeeds.
+        let mut s_ok = Session::new(anicraft_doc::Document::default());
+        let ok = super::import_with_budget(&mut s_ok, std::path::Path::new("flat16.psd"), &bytes, 256);
+        assert!(ok.is_ok(), "flattened 16-bit PSD within full composite budget should import");
     }
 }
 
