@@ -70,8 +70,15 @@ fn import_with_budget(s: &mut Session, path: &std::path::Path, bytes: &[u8], bud
     };
 
     if psd.layers().is_empty() {
-        let composite_bytes = composite_decode_bytes(u64::from(doc_w), u64::from(doc_h), psd.header.depth, psd.header.channels)
-            .ok_or_else(|| collector.budget_error())?;
+        let composite_bytes = composite_decode_bytes(
+            u64::from(doc_w),
+            u64::from(doc_h),
+            psd.header.depth,
+            psd.header.channels,
+            psd.header.color_mode,
+            psd.merged_has_alpha(),
+        )
+        .ok_or_else(|| collector.budget_error())?;
         collector.admit_bytes(composite_bytes)?;
         let img = psd.composite_rgba8().map_err(|e| EngineError::Format(format!("{}: {e}", path.display())))?;
         let name: String = path.file_stem().map_or_else(|| "Background".into(), |n| n.to_string_lossy().chars().take(128).collect());
@@ -138,17 +145,21 @@ fn native_plane_bytes(w: u64, h: u64, depth: u16) -> Option<u64> {
 /// Maximum scratch buffer retained by ZIP decompression during channel conversion (1 MiB).
 const ZIP_SCRATCH_BYTES: u64 = 1024 * 1024;
 
+fn color_channel_count(color_mode: ColorMode) -> Option<u64> {
+    match color_mode {
+        ColorMode::Rgb | ColorMode::Lab => Some(3),
+        ColorMode::Cmyk => Some(4),
+        ColorMode::Grayscale | ColorMode::Indexed | ColorMode::Bitmap | ColorMode::Duotone => Some(1),
+        _ => None,
+    }
+}
+
 /// Peak extra bytes held above the RGBA8 output by `Layer::rgba8`, taking the larger of
 /// the conversion phase (converted planes + native channel + ZIP scratch, before output)
 /// and the interleaving phase (converted planes + output, after native channels are freed).
 fn layer_transient_decode_bytes(width: u64, height: u64, depth: u16, color_mode: ColorMode, record: &LayerRecord) -> Option<u64> {
     let pixels = width.checked_mul(height)?;
-    let color_channels = match color_mode {
-        ColorMode::Rgb | ColorMode::Lab => 3u64,
-        ColorMode::Cmyk => 4,
-        ColorMode::Grayscale | ColorMode::Indexed | ColorMode::Bitmap | ColorMode::Duotone => 1,
-        _ => return None,
-    };
+    let color_channels = color_channel_count(color_mode)?;
     let has_alpha = u64::from(record.channel(CHANNEL_TRANSPARENCY).is_some());
     let converted_planes = pixels.checked_mul(color_channels + has_alpha)?;
     if depth == 8 {
@@ -160,15 +171,24 @@ fn layer_transient_decode_bytes(width: u64, height: u64, depth: u16, color_mode:
 }
 
 /// Peak decoded byte size held simultaneously by `PsdFile::composite_rgba8`:
-/// all `channels` native planes at `depth`, converted 8-bit planes (when `depth != 8`),
-/// plus the 8-bit RGBA output buffer.
-fn composite_decode_bytes(width: u64, height: u64, depth: u16, channels: u16) -> Option<u64> {
+/// all `channels` native planes at `depth`, converted 8-bit planes (color channels plus
+/// merged alpha when `depth != 8`), plus the 8-bit RGBA output buffer.
+fn composite_decode_bytes(
+    width: u64,
+    height: u64,
+    depth: u16,
+    channels: u16,
+    color_mode: ColorMode,
+    merged_has_alpha: bool,
+) -> Option<u64> {
     let native_plane = native_plane_bytes(width, height, depth)?;
     let native_bytes = native_plane.checked_mul(u64::from(channels))?;
     let conversion_bytes = if depth == 8 {
         0
     } else {
-        width.checked_mul(height)?.checked_mul(u64::from(channels))?
+        let converted_channels = color_channel_count(color_mode)
+            .map_or(u64::from(channels), |cc| cc + u64::from(merged_has_alpha));
+        width.checked_mul(height)?.checked_mul(converted_channels)?
     };
     let output_bytes = layer_rgba_bytes(width, height)?;
     native_bytes.checked_add(conversion_bytes)?.checked_add(output_bytes)
@@ -441,44 +461,50 @@ impl Collector<'_> {
         let Some(mut stack) = pending.take() else {
             return;
         };
-        if stack.base_own_alpha < 1.0 {
-            for px in stack.img.data.as_chunks_mut::<4>().0 {
-                px[3] = (f32::from(px[3]) * stack.base_own_alpha).round().clamp(0.0, 255.0) as u8;
+        let has_composited = !stack.clipped_names.is_empty();
+        let layer_alpha = if has_composited {
+            if stack.base_own_alpha < 1.0 {
+                for px in stack.img.data.as_chunks_mut::<4>().0 {
+                    px[3] = (f32::from(px[3]) * stack.base_own_alpha).round().clamp(0.0, 255.0) as u8;
+                }
             }
-        }
-        if !stack.clipped_names.is_empty() {
-            let (noun, verb) = if stack.clipped_names.len() == 1 {
-                ("layer", "is")
-            } else {
-                ("layers", "are")
-            };
-            self.notes.push(format!(
-                "Clipping stack \"{}\" was flattened into one bitmap. Clipped {} {} {} not independently editable in the imported timeline.",
-                stack.name,
-                noun,
-                format_quoted_list(&stack.clipped_names),
-                verb,
-            ));
-        }
-        if !stack.hidden_clipped.is_empty() {
-            let (noun, verb) = if stack.hidden_clipped.len() == 1 {
-                ("layer", "was")
-            } else {
-                ("layers", "were")
-            };
-            self.notes.push(format!(
-                "Hidden clipped {} {} {} omitted from clipping stack \"{}\".",
-                noun,
-                format_quoted_list(&stack.hidden_clipped),
-                verb,
-                stack.name,
-            ));
-        }
-        if let Some((bmp, psd_layer)) = build_layer(self.s, stack.name, stack.visible, stack.parent_alpha, stack.img) {
+            stack.parent_alpha
+        } else {
+            (stack.parent_alpha * stack.base_own_alpha).clamp(0.0, 1.0)
+        };
+        if let Some((bmp, psd_layer)) = build_layer(self.s, stack.name.clone(), stack.visible, layer_alpha, stack.img) {
             self.bitmaps.push(bmp);
             out.push(psd_layer);
+            if has_composited {
+                let (noun, verb) = if stack.clipped_names.len() == 1 {
+                    ("layer", "is")
+                } else {
+                    ("layers", "are")
+                };
+                self.notes.push(format!(
+                    "Clipping stack \"{}\" was flattened into one bitmap. Clipped {} {} {} not independently editable in the imported timeline.",
+                    stack.name,
+                    noun,
+                    format_quoted_list(&stack.clipped_names),
+                    verb,
+                ));
+            }
+            if !stack.hidden_clipped.is_empty() {
+                let (noun, verb) = if stack.hidden_clipped.len() == 1 {
+                    ("layer", "was")
+                } else {
+                    ("layers", "were")
+                };
+                self.notes.push(format!(
+                    "Hidden clipped {} {} {} omitted from clipping stack \"{}\".",
+                    noun,
+                    format_quoted_list(&stack.hidden_clipped),
+                    verb,
+                    stack.name,
+                ));
+            }
         } else {
-            self.skipped += 1;
+            self.skipped += 1 + stack.clipped_names.len();
         }
     }
 }
@@ -1783,10 +1809,19 @@ mod tests {
     #[test]
     fn composite_budget_includes_native_and_conversion_planes() {
         // 8192x8192 32-bit RGBA: 1 GiB native + 256 MiB converted + 256 MiB RGBA8 = 1.5 GiB > 512 MiB.
-        let big = super::composite_decode_bytes(8192, 8192, 32, 4);
+        let big = super::composite_decode_bytes(8192, 8192, 32, 4, super::ColorMode::Rgb, true);
         assert_eq!(big, Some(1_610_612_736));
         assert!(big.is_some_and(|b| b > super::MAX_DECODED_PSD_BYTES));
-        assert_eq!(super::composite_decode_bytes(u64::from(u32::MAX), u64::from(u32::MAX), 32, 4), None);
+        assert_eq!(
+            super::composite_decode_bytes(u64::from(u32::MAX), u64::from(u32::MAX), 32, 4, super::ColorMode::Rgb, true),
+            None
+        );
+
+        // 4096x4096 16-bit RGB with 10 channels (3 color + 1 alpha + 6 spot):
+        // native = 10 * 32 MiB = 320 MiB, converted = 4 * 16 MiB = 64 MiB, output = 64 MiB -> 448 MiB <= 512 MiB.
+        let ten_ch = super::composite_decode_bytes(4096, 4096, 16, 10, super::ColorMode::Rgb, true);
+        assert_eq!(ten_ch, Some(448 * 1024 * 1024));
+        assert!(ten_ch.is_some_and(|b| b <= super::MAX_DECODED_PSD_BYTES));
 
         // 4x4 16-bit flattened PSD: output is 64 B, native is 128 B, converted is 64 B (256 B total).
         let mut b = PsdBuilder::new(4, 4).depth(16);
@@ -2046,6 +2081,56 @@ mod tests {
         let rgba_dis = render_psd_bytes(&psd.to_bytes().unwrap_or_default());
         assert_eq!(pixel(&rgba_dis, 0, 0), [255, 0, 0, 255], "disabled inverted mask must stay ignored");
         assert_eq!(pixel(&rgba_dis, 1, 0), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn non_clipped_zero_opacity_sibling_retains_opaque_bitmap_and_editable_alpha() {
+        // Unrelated sibling at opacity 0 in a document that also has a clipping stack
+        // must keep its stored bitmap pixels opaque and put opacity on element.color.
+        let mut b = PsdBuilder::new(4, 4);
+        let mut zero_sibling = LayerSpec::new("ZeroSibling", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        zero_sibling.opacity = 0;
+        b.push_layer(zero_sibling);
+        b.push_layer(LayerSpec::new("Base", 2, 2, 2, 2, PixelData::Rgba8([0, 0, 255, 255].repeat(4))));
+        let mut clipped = LayerSpec::new("Clipped", 2, 2, 2, 2, PixelData::Rgba8([0, 255, 0, 255].repeat(4)));
+        clipped.clipping = true;
+        b.push_layer(clipped);
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let imp = super::import(&mut s, std::path::Path::new("sibling_zero.psd"), &b.to_bytes().unwrap_or_default());
+        assert!(imp.is_ok());
+        if let Ok(imp) = imp {
+            assert_eq!(imp.layers[0].name, "ZeroSibling");
+            assert_eq!(imp.layers[0].element.alpha, 0.0, "element opacity should preserve 0.0");
+            let bmp = &s.doc.bitmaps[0];
+            assert_eq!(bmp.pixels().and_then(|p| p.rgba.get(3).copied()), Some(255), "stored bitmap alpha must remain opaque so opacity stays editable");
+        }
+    }
+
+    #[test]
+    fn unwritable_clip_stack_bitmap_skips_base_and_clipped_children_without_flattening_note() {
+        // 9000x1 base fits decode budget but exceeds Bitmap::MAX_EDGE (8192).
+        // Neither base nor clipped child can be stored; skipped must count both (2)
+        // and no false flattening note should appear alongside a valid sibling.
+        let mut b = PsdBuilder::new(9000, 4);
+        b.push_layer(LayerSpec::new("TooWideBase", 0, 0, 9000, 1, PixelData::Rgba8([0, 0, 255, 255].repeat(9000))));
+        let mut clipped = LayerSpec::new("WideClipped", 0, 0, 4, 1, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        clipped.clipping = true;
+        b.push_layer(clipped);
+        b.push_layer(LayerSpec::new("ValidSibling", 0, 1, 2, 2, PixelData::Rgba8([0, 255, 0, 255].repeat(4))));
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(9000 * 4)));
+
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let imp = super::import(&mut s, std::path::Path::new("wide_stack.psd"), &b.to_bytes().unwrap_or_default());
+        assert!(imp.is_ok());
+        if let Ok(imp) = imp {
+            assert_eq!(imp.layers.len(), 1);
+            assert_eq!(imp.layers[0].name, "ValidSibling");
+            assert_eq!(imp.skipped, 2, "must count both base and composited clipped child as skipped");
+            let summary = imp.report_summary();
+            assert_eq!(summary, "2 layers could not be imported.", "must not emit false flattening note: {summary}");
+        }
     }
 }
 
