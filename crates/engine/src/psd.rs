@@ -129,7 +129,12 @@ fn native_plane_bytes(w: u64, h: u64, depth: u16) -> Option<u64> {
     }
 }
 
-/// Peak transient channel-plane bytes held by `Layer::rgba8` alongside the RGBA8 output.
+/// Maximum scratch buffer retained by ZIP decompression during channel conversion (1 MiB).
+const ZIP_SCRATCH_BYTES: u64 = 1024 * 1024;
+
+/// Peak extra bytes held above the RGBA8 output by `Layer::rgba8`, taking the larger of
+/// the conversion phase (converted planes + native channel + ZIP scratch, before output)
+/// and the interleaving phase (converted planes + output, after native channels are freed).
 fn layer_transient_decode_bytes(width: u64, height: u64, depth: u16, color_mode: ColorMode, record: &LayerRecord) -> Option<u64> {
     let pixels = width.checked_mul(height)?;
     let color_channels = match color_mode {
@@ -140,8 +145,12 @@ fn layer_transient_decode_bytes(width: u64, height: u64, depth: u16, color_mode:
     };
     let has_alpha = u64::from(record.channel(CHANNEL_TRANSPARENCY).is_some());
     let converted_planes = pixels.checked_mul(color_channels + has_alpha)?;
-    let native_scratch = if depth == 8 { 0 } else { native_plane_bytes(width, height, depth)? };
-    converted_planes.checked_add(native_scratch)
+    if depth == 8 {
+        return Some(converted_planes);
+    }
+    let conversion_extra = native_plane_bytes(width, height, depth)?.checked_add(ZIP_SCRATCH_BYTES)?;
+    let output_bytes = layer_rgba_bytes(width, height)?;
+    converted_planes.checked_add(conversion_extra.saturating_sub(output_bytes))
 }
 
 /// Peak decoded byte size held simultaneously by `PsdFile::composite_rgba8`:
@@ -1797,6 +1806,31 @@ mod tests {
         assert!(matches!(res, Err(crate::EngineError::Format(ref m)) if m.contains("512 MiB decoded pixel budget")));
         assert_eq!(s.timeline().layers.len(), before_layers);
         assert!(s.doc.bitmaps.is_empty());
+    }
+
+    #[test]
+    fn layer_transient_decode_peak_uses_max_of_conversion_and_interleave_phases() {
+        let mut b16 = PsdBuilder::new(4, 4).depth(16);
+        b16.push_layer(LayerSpec::new("Rgb16A", 0, 0, 2, 2, PixelData::Rgba16(vec![65535; 2 * 2 * 4])));
+        b16.composite(PixelData::Rgba16(vec![0; 4 * 4 * 4]));
+        let Ok(psd16) = b16.build() else {
+            return;
+        };
+        if let Some(rec16) = psd16.layers().first() {
+            // 7500x7500 16-bit RGB + alpha:
+            // output = 225 MB, converted = 225 MB, native = 112.5 MB (+1 MiB ZIP).
+            // Real peak is 450 MB (interleave) < 512 MiB, NOT 562.5 MB.
+            let out16 = super::layer_rgba_bytes(7500, 7500).unwrap_or(u64::MAX);
+            let extra16 = super::layer_transient_decode_bytes(7500, 7500, 16, super::ColorMode::Rgb, rec16).unwrap_or(u64::MAX);
+            assert_eq!(out16 + extra16, 450_000_000);
+            assert!(out16 + extra16 <= super::MAX_DECODED_PSD_BYTES);
+
+            // 7500x7500 32-bit RGB + alpha:
+            // conversion holds 225 MB + 225 MB + 1 MiB = 451,048,576 B <= 512 MiB.
+            let extra32 = super::layer_transient_decode_bytes(7500, 7500, 32, super::ColorMode::Rgb, rec16).unwrap_or(u64::MAX);
+            assert_eq!(out16 + extra32, 450_000_000 + super::ZIP_SCRATCH_BYTES);
+            assert!(out16 + extra32 <= super::MAX_DECODED_PSD_BYTES);
+        }
     }
 }
 
