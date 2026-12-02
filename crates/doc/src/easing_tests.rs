@@ -375,3 +375,21 @@ fn an_animate_acceleration_eases_the_way_flash_draws_it() {
     assert!(starts_quickly.apply(0.25) > 0.25, "{starts_quickly:?}");
     assert_eq!(Easing::from_flash_acceleration(0.0), Easing::Linear);
 }
+
+#[test]
+fn a_reversed_ease_plays_the_ease_backwards() {
+    let sampled = Easing::Sampled(Arc::new(SampledEase::new("Wobble", "p", "wobble", (0..=64).map(|i| (i as f32 / 64.0).powf(1.7)).collect())));
+    for e in all().into_iter().chain([sampled]) {
+        let back = e.reversed();
+        // A plug-in's table becomes the curve through its samples: close, not exact.
+        let tolerance = if e.sampled().is_some() { 2e-2 } else { 2e-3 };
+        for i in 0..=100 {
+            let t = i as f32 / 100.0;
+            assert!((back.apply(t) - (1.0 - e.apply(1.0 - t))).abs() < tolerance, "{} at {t}: {} vs {}", e.label(), back.apply(t), 1.0 - e.apply(1.0 - t));
+        }
+        if e.family().is_some() {
+            assert_eq!(back.reversed(), e, "twice reversed is the ease itself");
+        }
+    }
+    assert_eq!((Easing::QuadIn.reversed(), Easing::BackInOut.reversed()), (Easing::QuadOut, Easing::BackInOut));
+}

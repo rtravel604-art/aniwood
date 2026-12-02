@@ -156,6 +156,8 @@ This page is generated from the editor's shortcut map, so it always matches the 
 | Align › Top | Ctrl+Alt+4 | ⌥⌘4 |
 | Align › Vertical Center | Ctrl+Alt+5 | ⌥⌘5 |
 | Align › Bottom | Ctrl+Alt+6 | ⌥⌘6 |
+| Shape › Advanced Smooth… | Ctrl+Alt+Shift+M | ⌥⇧⌘M |
+| Shape › Advanced Straighten… | Ctrl+Alt+Shift+N | ⌥⇧⌘N |
 
 ## Control
 

@@ -70,7 +70,6 @@ const REPORTS: &[(&str, &[(&str, usize)])] = &[
         "sounds",
         &[
             ("missing sound files", 1),
-            ("sound in and out points (played whole)", 1),
             ("sounds in formats AniCraft can't decode", 2),
             ("unknown sound effects (played without)", 1),
         ],
@@ -402,15 +401,23 @@ fn sounds_come_across_with_their_sync_repeats_and_effects() {
             // An effect AniCraft doesn't know plays without one (reported).
             (16, Some((beep, SoundSync::Event, 1, SoundEffect::None))),
             (18, Some((beep, SoundSync::Stop, 1, SoundEffect::None))),
-            // In and out points are reported; the sound plays whole.
+            // Its in and out points are read below.
             (20, Some((beep, SoundSync::Event, 1, SoundEffect::None))),
             // IMA ADPCM WAV is now decoded by craft-audio.
             (22, Some((voice, SoundSync::Event, 1, SoundEffect::None))),
         ]
     );
-    // The soundtrack hears them: the stream across the movie and the beeps where they start.
+    // In and out points (ADR 0140) are samples at 44.1 kHz whatever the sound's rate: 441 and
+    // 8820 are 0.01 s and 0.2 s, frames 110 and 2205 of a sound at 11025 Hz. The other frames
+    // play their sounds whole.
+    let points = |at: u32| doc.timeline(0).layers[1].keyframes.iter().find(|k| k.start == at).and_then(|k| k.sound.as_ref()).map(|s| (s.in_frames, s.out_frames));
+    assert_eq!((points(20), points(0)), (Some((110, Some(2205))), Some((0, None))));
+    // The soundtrack hears them: the stream across the movie and the beeps where they start,
+    // the trimmed one for 0.19 s.
     let voices = anicraft_doc::sound::voices(&doc, 44_100);
     assert!(voices.len() >= 6, "{}", voices.len());
+    let trimmed: Vec<u64> = voices.iter().filter(|v| v.first == 110).map(|v| v.end - v.at).collect();
+    assert_eq!(trimmed, [8380], "(2205 - 110) frames at 11025 Hz, in output frames");
 }
 
 /// ADR 0086: a Screen Video comes across as a still of its first frame, which its instance

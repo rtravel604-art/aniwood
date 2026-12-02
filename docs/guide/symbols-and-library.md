@@ -59,6 +59,24 @@ Names must be unique within a folder (capitals aside).
 
 You can also make symbols by importing (see [Importing into the Library](#importing-into-the-library)).
 
+## A symbol's layers on the timeline, and back
+
+**Break Apart** (Ctrl+B) leaves one frame of a symbol's artwork. To keep its animation, select
+the instance and choose **Modify › Break Apart Symbol to Layers** (or right-click it): every
+layer of the symbol, with its keyframes, tweens, masks and guides, lands in a folder named
+after the symbol, above the instance's layer, starting on the frame the instance's keyframe
+starts on and placed as the instance was. The symbol stays in the Library, and its other
+instances don't change.
+
+Layers can't carry everything an instance has. Its filters and blend mode apply to the symbol
+as one picture, and a motion tween inside a turned, flipped or stretched instance keeps its
+keys exactly but may differ slightly between them. The status bar says so when that happens.
+
+The other way round, select layers in the layer list and choose **Modify › Convert Layers to
+Symbol** (also in the layers' right-click menu). The layers move into a new graphic symbol, and
+one layer holding an instance of it takes their place, for as many frames as they had. Nothing
+on the stage moves. A folder or a mask goes with the layers inside it.
+
 ## Editing a symbol in place
 
 To edit a symbol, open it in place:
@@ -118,6 +136,31 @@ Select an instance and Properties shows its settings. The title says what it is,
 
 With several instances selected, any row where they differ says **mixed**. Changing it sets
 all of them.
+
+### The Frame Picker
+
+Choosing a graphic's first frame by number is slow when the symbol holds a chart of mouth
+shapes or hand poses. **Window › Frame Picker** shows the frames as pictures instead. Select
+the graphic instance on the stage and click a frame: the instance starts on it. The frame the
+instance starts on has a heavier border and a filled caption.
+
+* **Looping**: Loop, Play once or Single frame, the same setting as in Properties. For
+  lip-sync, choose **Single frame** so the instance holds the pose you pick.
+* **Create keyframe**: with this on, a pick first makes a keyframe at the playhead, so the
+  frames before it keep the pose they had. Move the playhead, click a mouth, move on, click
+  the next.
+* **All frames** or **Keyframes only**: a symbol drawn with one pose per keyframe shows one
+  picture per pose with Keyframes only. A dot marks the frames where a keyframe starts, and a
+  frame's label shows beside its number.
+* **Pictures** or **List**, and a slider for the size of the pictures.
+* **Pin** keeps the panel on this symbol when you select something else. A pick then goes to
+  that symbol's instance at the playhead.
+
+A long symbol shows 200 frames at a time; **Earlier** and **Later** move through it.
+
+From the keyboard: Tab to a frame, then the arrow keys move through the frames, **Home** and
+**End** go to the first and last one shown, and **Enter** or **Space** picks. The panel has no
+shortcut until you give it one in the shortcut editor.
 
 ### Swapping a symbol
 

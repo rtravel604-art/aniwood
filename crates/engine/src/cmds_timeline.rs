@@ -450,6 +450,8 @@ pub(crate) fn insert_keyframe_at(layer: &mut Layer, frame: u32, copy: bool) -> R
     let elements = if copy { evaluate_layer_elements(layer, frame).map(|(_, e)| e.into_owned()) } else { None };
     // On an armature layer a copy keeps the pose the frame shows (tweened between keys).
     let pose = if copy { anicraft_doc::armature::pose_at(layer, frame) } else { None };
+    // And the keyframe's effects as the frame shows them (ADR 0141), so the look doesn't jump.
+    let effects = if copy { layer.effects_at(frame).map(std::borrow::Cow::into_owned) } else { None };
     // Past the end of a motion tween, a copy starts from how its object looks at the end.
     let last_state = match layer.keyframes.iter().rposition(|k| k.start < frame) {
         Some(i) if copy && layer.keyframe_index_at(frame).is_none() => {
@@ -477,6 +479,7 @@ pub(crate) fn insert_keyframe_at(layer: &mut Layer, frame: u32, copy: bool) -> R
             nk.tween = tween;
             nk.motion = motion;
             nk.pose = pose.unwrap_or_default();
+            nk.effects = effects.unwrap_or_default();
             layer.keyframes.insert(i + 1, Arc::new(nk));
         }
         None => {
@@ -489,6 +492,7 @@ pub(crate) fn insert_keyframe_at(layer: &mut Layer, frame: u32, copy: bool) -> R
                     if copy {
                         nk.elements = last_state.unwrap_or_else(|| k.elements.clone());
                         nk.pose = k.pose.clone();
+                        nk.effects = k.effects.clone();
                     }
                     k.duration = frame - k.start;
                 }

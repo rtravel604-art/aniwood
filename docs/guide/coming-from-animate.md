@@ -23,6 +23,8 @@ Animator and Designer, plus your own saved workspaces and Reset.
 | Properties | Properties on the right (**Window › Properties**). |
 | Library | The Library on the right (**Window › Library**). |
 | Motion Editor | A tab beside the timeline (**Window › Motion Editor**). |
+| Frame Picker | **Window › Frame Picker**: pictures of a graphic's frames; click one to start the instance on it, with Create keyframe, looping, keyframes only and a pin. |
+| Layer effects (colour effect, blend, filters on a frame) | Properties › **Layer effects**, for the whole layer or the keyframe at the playhead. Effects in an Animate file aren't read yet. |
 | Actions (**F9**) | The Actions panel, same key (**Window › Actions**). |
 | Movie Explorer (**Alt+F3**) | Same key; a tab next to the Library (**Window › Movie Explorer**). |
 | Output | The Output panel inside Test Movie, and **Window › Output**, which keeps the last run's lines. |
@@ -97,6 +99,12 @@ Deco and the Spray Brush. More on the tools in [Drawing](drawing.md); Asset Warp
 | Edit symbols | **Ctrl+E** | Edit › Edit Symbols |
 | Break apart | **Ctrl+B** | Modify › Break Apart |
 | Distribute to layers | **Ctrl+Shift+D** | Modify › Timeline › Distribute to Layers |
+| Distribute to keyframes | | Modify › Timeline › Distribute to Keyframes |
+| Reverse frames | | Modify › Timeline › Reverse Frames. A long last hold stays at the end unless you select all of it: see [Reverse Frames](timeline.md#reverse-frames) |
+| Convert to frame-by-frame animation | | Modify › Timeline › Convert to Frame-by-Frame Animation |
+| Break apart a symbol to layers | | Modify › Break Apart Symbol to Layers |
+| Convert layers to a symbol | | Modify › Convert Layers to Symbol |
+| Split audio | | Modify › Timeline › Split Audio, or right-click the frames |
 | Duplicate | **Ctrl+D** | Edit › Duplicate |
 | Paste in place | **Ctrl+Shift+V** | Edit › Paste in Place |
 | Deselect all | **Ctrl+Shift+A** | Edit › Deselect All |

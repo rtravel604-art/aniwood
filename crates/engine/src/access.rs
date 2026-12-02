@@ -384,6 +384,8 @@ pub const NOT_FILES: &[&str] = &[
     "layer.move",
     "layer.new_folder",
     "layer.set_opacity",
+    "modify.break_apart_to_layers",
+    "modify.layers_to_symbol",
     "motion.info",
     "motion.set_path",
     "motion.clear_path",

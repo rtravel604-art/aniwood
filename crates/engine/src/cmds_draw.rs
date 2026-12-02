@@ -34,7 +34,15 @@ pub fn specs() -> Vec<CommandSpec> {
         c("element.set_color_effect", "Colour Effect", "", None, "{style?: none|brightness|tint|advanced|alpha (default: the style the values belong to, else each element's own), alpha? (%, 0..100), brightness? (%, -100..100), tint? (#rrggbb), tint_amount? (%, 0..100), red_multiplier?, green_multiplier?, blue_multiplier?, alpha_multiplier? (%, -100..100), red_offset?, green_offset?, blue_offset?, alpha_offset? (-255..255)} on every selected element (ADR 0056); values not given keep each element's own. A new style starts from the look it can keep: Advanced is exactly the effect before, Alpha keeps the opacity, Brightness and Tint start at 0 %. The camera has no opacity (no Alpha style, alpha multiplier or offset)", true, |s, p| s.each_layer(true, |s| set_color_effect(s, p))),
         c("element.set_blend", "Blending", "", None, "{mode: normal|layer|darken|multiply|lighten|screen|overlay|hardlight|add|subtract|difference|invert|alpha|erase} on the selected movie clip and button instances", true, |s, p| s.each_layer(false, |s| set_blend(s, p))),
         c("element.set_filters", "Filters", "", None, "{filters: [{type: blur|drop_shadow|glow|bevel|gradient_glow|gradient_bevel|adjust_color, …values, enabled?: bool (default true; false switches it off, keeping its settings)}]} replaces the selected movie clip and button instances' filters (in order; [] removes them). Bevel: shadow_color, highlight_color, side: inner|outer|full, knockout; gradient filters: stops: [{offset 0..1, color \"#rrggbbaa\"}] (Gradient Glow's start and Gradient Bevel's middle stay transparent)", true, |s, p| s.each_layer(false, |s| crate::cmds_filter::set_filters(s, p))),
-        c("element.set_loop", "Looping", "", None, "{loop?: loop|play_once|single_frame, first_frame?}", true, |s, p| s.each_layer(false, |s| set_loop(s, p))),
+        c(
+            "element.set_loop",
+            "Looping",
+            "",
+            None,
+            "{loop?: loop|play_once|single_frame, first_frame? (0-based), keyframe?: true (the change starts at the playhead: a keyframe is made there first when the frame is inside a longer one, as the Frame Picker's Create Keyframe does; a motion tween's span stays whole)} for the selected symbol instances → {instances, keyframe: whether one was made}",
+            true,
+            |s, p| s.each_layer(false, |s| set_loop(s, p)),
+        ),
         c("symbol.set_kind", "Symbol Type", "", None, "{kind: graphic|movie_clip|button, symbol?: id (default: the symbols of every selected instance)}", true, set_symbol_kind),
         c(
             "symbol.set_scale_grid",
@@ -111,7 +119,7 @@ pub(crate) fn style(s: &Session, p: &Value, closed: bool) -> Result<(Option<Pain
     Ok((fill, stroke))
 }
 
-fn rect_params(p: &Value) -> Result<(f32, f32, f32, f32)> {
+pub(crate) fn rect_params(p: &Value) -> Result<(f32, f32, f32, f32)> {
     let (x, y, w, h) = (f32_req(p, "x")?, f32_req(p, "y")?, f32_req(p, "w")?, f32_req(p, "h")?);
     if w.abs() < 0.5 || h.abs() < 0.5 {
         return Err(EngineError::Param("shape is too small (width and height must be at least 0.5)".into()));
@@ -137,7 +145,7 @@ pub(crate) fn add_shape(s: &mut Session, name: &str, local: Path, origin: Vec2, 
         name: String::new(),
         transform: Affine::translate(origin.x, origin.y),
         color: ColorEffect::default(),
-        kind: ElementKind::Shape(Shape { path: Arc::new(local), fill, stroke, fill_rule: Default::default(), merge, warp: None }),
+        kind: ElementKind::Shape(Shape { path: Arc::new(local), fill, stroke, fill_rule: Default::default(), merge, warp: None, primitive: None }),
     };
     if merge {
         let merged = crate::merge::merge_in(s, vec![el])?;
@@ -803,6 +811,17 @@ fn set_loop(s: &mut Session, p: &Value) -> Result<Value> {
     if mode.is_none() && first.is_none() {
         return Err(EngineError::Param("pass 'loop' and/or 'first_frame'".into()));
     }
+    // Create Keyframe (P-026): the change starts at the playhead, and the frames before it
+    // keep what they showed. (A command that fails is undone, the new keyframe with it.)
+    let mut made = false;
+    if opt_bool(p, "keyframe")?.unwrap_or(false) {
+        let frame = s.frame;
+        let layer = s.layer_mut(None)?;
+        if layer.keyframe_at(frame).is_some_and(|k| k.start != frame && k.motion.is_none()) {
+            crate::cmds_timeline::insert_keyframe_at(layer, frame, true)?;
+            made = true;
+        }
+    }
     let mut n = 0;
     for e in s.selected_elements_mut()? {
         if let ElementKind::Symbol { loop_mode, first_frame, .. } = &mut e.kind {
@@ -818,7 +837,7 @@ fn set_loop(s: &mut Session, p: &Value) -> Result<Value> {
     if n == 0 {
         return Err(EngineError::State("select a symbol instance first".into()));
     }
-    Ok(json!({"instances": n}))
+    Ok(json!({"instances": n, "keyframe": made}))
 }
 
 /// A symbol's kind, for every instance of it: a graphic keeps step with the timeline it is
@@ -1139,7 +1158,7 @@ fn convert_to_bitmap(s: &mut Session, _: &Value) -> Result<Value> {
             stroke: None,
             fill_rule: anicraft_geom::FillRule::NonZero,
             merge: false,
-            warp: None,
+            warp: None, primitive: None,
         }),
     });
     for l in layers {
@@ -1239,7 +1258,7 @@ fn trace_bitmap(s: &mut Session, p: &Value) -> Result<Value> {
                         stroke: None,
                         fill_rule: anicraft_geom::FillRule::NonZero,
                         merge: true,
-                        warp: None,
+                        warp: None, primitive: None,
                     }),
                 }
             })
@@ -1478,7 +1497,7 @@ fn place_bitmap(s: &mut Session, bitmap: anicraft_doc::BitmapId, x: f32, y: f32)
             stroke: None,
             fill_rule: anicraft_geom::FillRule::NonZero,
             merge: false,
-            warp: None,
+            warp: None, primitive: None,
         }),
     };
     s.editable_keyframe()?.elements.push(Arc::new(el));

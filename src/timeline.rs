@@ -385,6 +385,26 @@ fn elided_name(p: &egui::Painter, name: &str, color: Color32, width: f32) -> std
     p.layout_job(job)
 }
 
+/// Params for Reverse Frames and Convert to Frame-by-Frame (ADR 0140). Reverse Frames takes
+/// the selected frames when there are several, else the whole active layer; the conversion
+/// takes the tweens the selection touches, else the one at the playhead. `None`: neither.
+pub fn frame_ops_params(app: &App, id: &str) -> Option<serde_json::Value> {
+    let range = range_params(app).filter(|p| p["count"].as_u64().is_some_and(|n| n > 1));
+    match id {
+        "timeline.reverse_frames" => Some(range.unwrap_or_else(|| json!({}))),
+        "timeline.convert_to_frame_by_frame" => Some(range.unwrap_or_else(|| json!({"frame": app.s.frame, "count": 1}))),
+        _ => None,
+    }
+}
+
+/// Whether the active layer has something Reverse Frames (`tweens`: Convert to Frame-by-Frame)
+/// could act on: two keyframes or a motion tween; a tween or a motion tween.
+pub fn has_frame_ops(app: &App, tweens: bool) -> bool {
+    let Some(l) = app.s.active_layer() else { return false };
+    let moving = l.keyframes.iter().any(|k| k.motion.is_some() || k.tween.is_some());
+    if tweens { moving } else { moving || l.keyframes.len() > 1 }
+}
+
 /// Frame commands that act on the frame selection.
 pub const RANGE_COMMANDS: [&str; 7] = ["timeline.insert_frame", "timeline.remove_frame", "timeline.insert_keyframe", "timeline.insert_blank_keyframe", "timeline.clear_keyframe", "timeline.copy_frames", "timeline.cut_frames"];
 
@@ -1071,7 +1091,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
                 return;
             }
-            for id in ["layer.rename", "layer.new", "layer.new_folder", "layer.delete"] {
+            for id in ["layer.rename", "layer.new", "layer.new_folder", "layer.delete", "modify.layers_to_symbol"] {
                 menus::cmd_item(app, ui, id);
             }
             ui.separator();
@@ -1530,7 +1550,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             for id in ["timeline.cut_frames", "timeline.copy_frames", "timeline.paste_frames"] {
                 menus::cmd_item(app, ui, id);
             }
+            for id in ["timeline.reverse_frames", "timeline.convert_to_frame_by_frame"] {
+                menus::cmd_item(app, ui, id);
+            }
             ui.separator();
+            let here = app.s.active_layer().and_then(|l| l.keyframe_at(app.s.frame));
+            // A sound on these frames: cut it at the playhead, or shape it (ADR 0039, 0140).
+            if here.is_some_and(|k| k.sound.is_some()) {
+                menus::cmd_item(app, ui, "sound.split");
+                if ui.button(tr!("Edit Envelope…")).clicked() {
+                    crate::envelope::open(app);
+                    ui.close();
+                }
+                ui.separator();
+            }
             let here = app.s.active_layer().and_then(|l| l.keyframe_at(app.s.frame));
             if here.is_some_and(|k| k.motion.is_some()) {
                 if ui.button(tr!("Motion Editor")).clicked() {
@@ -2053,7 +2086,13 @@ fn waveform(p: &egui::Painter, doc: &anicraft_engine::doc::Document, fs: &anicra
     }
     let env = (!fs.effect.is_none()).then(|| fs.effect.points(fs.heard_seconds(snd, k.duration, doc.frame_count().saturating_sub(k.start), doc.stage.fps)));
     let rate = f64::from(dec.pcm.rate.max(1));
-    let total = if fs.looping { u64::MAX } else { len.saturating_mul(u64::from(fs.repeat.max(1))) };
+    // The part between its in and out points is what repeats (ADR 0140).
+    let (first, part) = fs.window(len);
+    let lead = fs.offset(len);
+    if part == 0 {
+        return true;
+    }
+    let total = if fs.looping { u64::MAX } else { part.saturating_mul(u64::from(fs.repeat.max(1))).saturating_sub(lead) };
     let per_point = f64::from(dec.pcm.rate) / f64::from(doc.stage.fps.max(1.0)) / f64::from(cell_w);
     let clip = p.clip_rect().intersect(span.shrink2(vec2(0.0, 1.0)));
     let (cy, h) = (clip.center().y, clip.height() * 0.5);
@@ -2067,17 +2106,7 @@ fn waveform(p: &egui::Painter, doc: &anicraft_engine::doc::Document, fs: &anicra
         }
         let b = b.min(total);
         // The source frames under this column, within one play of the sound.
-        let (s, n) = ((a % len) as usize, (b - a).min(len) as usize);
-        let range = if s + n <= len as usize {
-            dec.peaks.range(s, s + n)
-        } else {
-            let (p1, p2) = (dec.peaks.range(s, len as usize), dec.peaks.range(0, s + n - len as usize));
-            match (p1, p2) {
-                (Some((l1, h1)), Some((l2, h2))) => Some((l1.min(l2), h1.max(h2))),
-                (one, other) => one.or(other),
-            }
-        };
-        if let Some((lo, hi)) = range {
+        if let Some((lo, hi)) = crate::envelope::heard_range(&dec.peaks, (first, part, lead), a, b) {
             let g = env.as_deref().map_or(1.0, |pts| {
                 let (l, r) = crate::envelope::level_at(pts, a as f64 / rate);
                 l.max(r)

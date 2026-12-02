@@ -26,6 +26,7 @@ pub fn tool_topic(t: Tool) -> &'static str {
         Tool::Pen => "drawing.md#the-pen",
         Tool::Text => "text.md#typing-text",
         Tool::Pencil | Tool::Rect | Tool::Oval | Tool::Star | Tool::Line => "drawing.md#drawing-shapes-and-lines",
+        Tool::RectPrimitive | Tool::OvalPrimitive => "drawing.md#rectangle-and-oval-primitives",
         Tool::Brush | Tool::PaintBrush => "drawing.md#the-brush",
         Tool::Eraser => "drawing.md#eraser",
         Tool::PaintBucket | Tool::InkBottle | Tool::Eyedropper => "drawing.md#paint-bucket-ink-bottle-and-eyedropper",
@@ -50,6 +51,7 @@ pub fn panel_topic(p: Panel) -> &'static str {
         Panel::Actions => "interactivity.md#the-actions-panel",
         Panel::Output => "workspace.md#colour-and-output",
         Panel::Swatches => "drawing.md#swatches",
+        Panel::FramePicker => "symbols-and-library.md#the-frame-picker",
         Panel::Tools => "drawing.md#the-tools",
     }
 }
@@ -244,6 +246,9 @@ pub const COMMAND_TOPICS: &[(&str, &str)] = &[
     ("modify.lines_to_fills", "drawing.md#lines-to-fills-expanding-and-softening-fills"),
     ("modify.optimize", "drawing.md#smoothing-straightening-and-optimizing-curves"),
     ("modify.smooth", "drawing.md#smoothing-straightening-and-optimizing-curves"),
+    ("modify.advanced_smooth", "drawing.md#smoothing-straightening-and-optimizing-curves"),
+    ("modify.advanced_straighten", "drawing.md#smoothing-straightening-and-optimizing-curves"),
+    ("modify.distort", "drawing.md#distort"),
     ("modify.soften_fill_edges", "drawing.md#lines-to-fills-expanding-and-softening-fills"),
     ("modify.straighten", "drawing.md#smoothing-straightening-and-optimizing-curves"),
     ("modify.trace_bitmap", "images-and-sound.md#trace-bitmap"),

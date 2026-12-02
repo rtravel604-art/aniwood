@@ -27,6 +27,8 @@ fn tool_icon(tool: Tool) -> Icon {
         Tool::Eraser => Icon::Eraser,
         Tool::Rect => Icon::Rect,
         Tool::Oval => Icon::Oval,
+        Tool::RectPrimitive => Icon::RectPrimitive,
+        Tool::OvalPrimitive => Icon::OvalPrimitive,
         Tool::Star => Icon::PolyStar,
         Tool::Line => Icon::Line,
         Tool::PaintBucket => Icon::Bucket,
@@ -606,12 +608,12 @@ pub(crate) fn scale_grid_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_en
 }
 
 /// A property row for values: proportional label (left-aligned column), monospace fields.
-fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     crate::theme::form_row(ui, crate::theme::FORM_LABEL_DOCK, label, |ui| with_type(ui, Type::Data, add));
 }
 
 /// A property row whose field holds prose (names, labels, preset choices).
-fn row_prose(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn row_prose(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     crate::theme::form_row(ui, crate::theme::FORM_LABEL_DOCK, label, add);
 }
 
@@ -817,7 +819,7 @@ pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
     // ---- tool options first while a drawing tool is in hand: they're what you reach for ----
     // (While typing, the selected characters' section above takes the Text tool's place.)
     let typing = app.text_edit.is_some();
-    if (!typing || app.tool != Tool::Text) && matches!(app.tool, Tool::Rect | Tool::Oval | Tool::Star | Tool::Line | Tool::Pen | Tool::Text | Tool::Pencil | Tool::Brush | Tool::PaintBrush | Tool::Eraser | Tool::PaintBucket | Tool::InkBottle | Tool::Eyedropper) {
+    if (!typing || app.tool != Tool::Text) && matches!(app.tool, Tool::Lasso | Tool::RectPrimitive | Tool::OvalPrimitive | Tool::Rect | Tool::Oval | Tool::Star | Tool::Line | Tool::Pen | Tool::Text | Tool::Pencil | Tool::Brush | Tool::PaintBrush | Tool::Eraser | Tool::PaintBucket | Tool::InkBottle | Tool::Eyedropper) {
         let title = tr!("{tool} tool", tool = crate::i18n::t(app.tool.label()));
         section(ui, "prop_tool", Section::Rule, &title, None, |ui| tool_props(app, ui));
     }
@@ -867,6 +869,14 @@ pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
             (n, 0 | 1) => trn!("{n} element", "{n} elements", n),
             (n, l) => trn!("{n} element {on_layers}", "{n} elements {on_layers}", n, on_layers = trn!("on {n} layer", "on {n} layers", l)),
         };
+        // A Rectangle or Oval Primitive's own options (ADR 0142), while its outline is theirs:
+        // first, because they are what a primitive is selected for.
+        if let [one] = sel.as_slice()
+            && let ElementKind::Shape(sh) = &one.kind
+            && let Some(p) = sh.live_primitive()
+        {
+            section(ui, "prop_primitive", Section::Rule, crate::i18n::t(crate::primitives::title(&p)), None, |ui| crate::primitives::selected_rows(app, ui, one.id, p));
+        }
         section(ui, "prop_selection", Section::Rule, &title, None, |ui| selection_props(app, ui, e, &sel));
     } else if let Some((id, name)) = app.s.editing_symbol().and_then(|id| app.s.doc.symbol(id).map(|x| (id, x.name.clone()))) {
         // Inside a symbol, nothing selected: the symbol's own settings (ADR 0055).
@@ -880,21 +890,74 @@ pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
         // Mixed title: prose label, data value.
         let detail = format!("{} · {}", frame + 1, layer.name);
         section(ui, "prop_frame", Section::Rule, tr!("Frame"), Some(&detail), |ui| frame_props(app, ui, &layer, frame));
+        // ---- the layer's effects, and the keyframe's (ADR 0141) ----
+        let picked = app.s.picked_layers().len();
+        let detail = if picked > 1 { trn!("{n} layer", "{n} layers", picked) } else { layer.name.clone() };
+        section(ui, "prop_layer_effects", Section::Rule, tr!("Layer effects"), Some(&detail), |ui| {
+            // Its rows are the selection's own rows again: their ids are kept apart.
+            ui.push_id("layer_effects", |ui| layer_effects(app, ui, &layer, frame));
+        });
     }
 }
 
-/// The Blending row of a movie clip or button instance.
-fn blend_row(app: &mut App, ui: &mut egui::Ui, current: anicraft_engine::doc::BlendMode, differs: bool) {
+/// Properties › Layer effects (ADR 0141): a colour effect, a blend mode and filters for
+/// everything the layer draws, on every frame or over the keyframe at the playhead, as
+/// Animate's Frame properties offer them. With several layers selected in the layer list a
+/// change applies to them all, and rows where they differ say "mixed".
+fn layer_effects(app: &mut App, ui: &mut egui::Ui, layer: &anicraft_engine::doc::Layer, frame: u32) {
+    use anicraft_engine::doc::{Effects, takes_effects};
+    if !takes_effects(layer.kind) {
+        ui.label(text(Type::Caption, tr!("Effects apply to layers that draw artwork: a folder, the camera, a mask or a guide layer takes none.")));
+        return;
+    }
+    let has_key = layer.keyframe_at(frame).is_some();
+    let mut scope = if app.effects_scope == EffectOf::Frame && has_key { EffectOf::Frame } else { EffectOf::Layer };
+    row_prose(ui, tr!("Apply to"), |ui| {
+        if ui.radio(scope == EffectOf::Layer, tr!("Whole layer")).on_hover_text(tr!("The effects apply to everything the layer draws, on every frame")).clicked() {
+            scope = EffectOf::Layer;
+            app.effects_scope = scope;
+        }
+        let r = ui.add_enabled(has_key, egui::RadioButton::new(scope == EffectOf::Frame, tr!("This keyframe")));
+        let r = r.on_hover_text(tr!("The effects apply over the keyframe at the playhead, inside the layer's own; a classic or shape tween carries them to the next keyframe's")).on_disabled_hover_text(tr!("This frame is empty on the layer: a keyframe's effects need a keyframe"));
+        if r.clicked() {
+            scope = EffectOf::Frame;
+            app.effects_scope = scope;
+        }
+    });
+    // The effects of every selected layer that takes them (the first one's show).
+    let all: Vec<Effects> = {
+        let tl = app.s.timeline();
+        let layers = app.s.picked_layers().into_iter().filter_map(|id| tl.layer(id)).filter(|l| takes_effects(l.kind));
+        match scope {
+            EffectOf::Frame => layers.filter_map(|l| l.keyframe_at(frame)).map(|k| k.effects.clone()).collect(),
+            _ => layers.map(|l| l.effects.clone()).collect(),
+        }
+    };
+    let Some(first) = all.first().cloned() else { return };
+    let (colour, blend, filters) = crate::mixed::effects_mixed(&all);
+    colour_effect_rows(app, ui, &first.color, colour, scope);
+    blend_row(app, ui, first.blend, blend, scope);
+    filter_rows(app, ui, &first.filters, filters, scope);
+    if all.iter().any(|fx| !fx.is_none()) && ui.button(tr!("Remove Effects")).on_hover_text(tr!("No colour effect, Normal blending and no filters")).named(&scope.name(tr!("Remove Effects"))).clicked() {
+        app.run(scope.command(), json!({"clear": true}));
+    }
+}
+
+/// The Blending row of a movie clip or button instance, or of a layer or keyframe (ADR 0141).
+fn blend_row(app: &mut App, ui: &mut egui::Ui, current: anicraft_engine::doc::BlendMode, differs: bool, of: EffectOf) {
     row_prose(ui, tr!("Blending"), |ui| {
         egui::ComboBox::from_id_salt("prop_blend").selected_text(crate::i18n::t(current.label())).show_ui(ui, |ui| {
             for mode in anicraft_engine::doc::BlendMode::ALL {
                 if ui.selectable_label(mode == current, crate::i18n::t(mode.label())).clicked() && (mode != current || differs) {
-                    app.run("element.set_blend", json!({"mode": mode.key()}));
+                    match of.of() {
+                        None => app.run("element.set_blend", json!({"mode": mode.key()})),
+                        Some(_) => app.run(of.command(), json!({"blend": mode.key()})),
+                    };
                 }
             }
         })
         .response
-        .set_name(tr!("Blending"));
+        .set_name(&of.name(tr!("Blending")));
         mixed(ui, differs);
     });
 }
@@ -1005,19 +1068,63 @@ fn mixed(ui: &mut egui::Ui, differs: bool) {
     }
 }
 
-/// Whose colour effect the rows edit: the selected elements' (every style), or the camera's
-/// (ADR 0082: no opacity, so no Alpha style and no alpha channel in Advanced).
-#[derive(Clone, Copy, PartialEq)]
-enum EffectOf {
+/// Whose colour effect, blend mode and filters the rows edit: the selected elements' (every
+/// style), the camera's (ADR 0082: no opacity, so no Alpha style and no alpha channel in
+/// Advanced), or those of the layers selected in the layer list or of their keyframes at the
+/// playhead (ADR 0141).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EffectOf {
     Selection,
     Camera,
+    Layer,
+    Frame,
 }
 
 impl EffectOf {
+    /// The command that sets the colour effect (and, for a layer or keyframe, the blend mode
+    /// and the filters).
     fn command(self) -> &'static str {
         match self {
             EffectOf::Selection => "element.set_color_effect",
             EffectOf::Camera => "camera.set",
+            EffectOf::Layer => "layer.set_effects",
+            EffectOf::Frame => "timeline.set_frame_effects",
+        }
+    }
+
+    /// The `of` the filter commands take for a layer's or keyframe's list (`None`: the
+    /// selection's).
+    fn of(self) -> Option<&'static str> {
+        match self {
+            EffectOf::Selection | EffectOf::Camera => None,
+            EffectOf::Layer => Some("layer"),
+            EffectOf::Frame => Some("frame"),
+        }
+    }
+
+    /// `p` with that `of`.
+    fn params(self, mut p: Value) -> Value {
+        if let Some(k) = self.of() {
+            p["of"] = json!(k);
+        }
+        p
+    }
+
+    /// A control's name for assistive technology: its label, saying whose it is for a layer's
+    /// or keyframe's rows, so they never share a name with the selection's rows above them.
+    fn name(self, label: &str) -> String {
+        match self {
+            EffectOf::Selection | EffectOf::Camera => label.to_string(),
+            EffectOf::Layer => tr!("{name} (layer)", name = label),
+            EffectOf::Frame => tr!("{name} (keyframe)", name = label),
+        }
+    }
+
+    /// A process-wide id of these rows, apart from the same id of another's rows.
+    fn id(self, id: egui::Id) -> egui::Id {
+        match self.of() {
+            None => id,
+            Some(k) => id.with(k),
         }
     }
 }
@@ -1038,17 +1145,23 @@ fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: cra
             }
         })
         .response
-        .set_name(if camera { tr!("Camera colour effect style") } else { tr!("Colour effect style") });
+        .set_name(&if camera { tr!("Camera colour effect style").to_string() } else { of.name(tr!("Colour effect style")) });
         mixed(ui, m.style);
     });
     let pct = a11y::SliderLook { suffix: " %", max_decimals: Some(0), ..Default::default() };
-    let set = |app: &mut App, p: Value| live(app, if camera { tr_noop!("Camera Colour Effect") } else { tr_noop!("Colour Effect") }, cmd, p);
+    let undo = match of {
+        EffectOf::Selection => tr_noop!("Colour Effect"),
+        EffectOf::Camera => tr_noop!("Camera Colour Effect"),
+        EffectOf::Layer => tr_noop!("Layer Colour Effect"),
+        EffectOf::Frame => tr_noop!("Frame Colour Effect"),
+    };
+    let set = |app: &mut App, p: Value| live(app, undo, cmd, p);
     match *fx {
         ColorEffect::None => {}
         ColorEffect::Alpha(a) => {
             let mut v = a * 100.0;
             row(ui, tr!("Alpha"), |ui| {
-                if a11y::slider(ui, &mut v, 0.0..=100.0, tr!("Alpha"), pct).changed() {
+                if a11y::slider(ui, &mut v, 0.0..=100.0, &of.name(tr!("Alpha")), pct).changed() {
                     set(app, json!({"alpha": v}));
                 }
                 mixed(ui, m.alpha);
@@ -1057,7 +1170,7 @@ fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: cra
         ColorEffect::Brightness(b) => {
             let mut v = b * 100.0;
             row(ui, tr!("Brightness"), |ui| {
-                if a11y::slider(ui, &mut v, -100.0..=100.0, tr!("Brightness"), pct).changed() {
+                if a11y::slider(ui, &mut v, -100.0..=100.0, &of.name(tr!("Brightness")), pct).changed() {
                     set(app, json!({"brightness": v}));
                 }
                 mixed(ui, m.brightness);
@@ -1066,7 +1179,7 @@ fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: cra
         ColorEffect::Tint { color, amount } => {
             let mut c = rgb(color);
             row(ui, tr!("Tint"), |ui| {
-                if crate::colour::button(ui, &mut c).named(tr!("Tint colour")).changed() {
+                if crate::colour::button(ui, &mut c).named(&of.name(tr!("Tint colour"))).changed() {
                     set(app, json!({"tint": hex(c)}));
                 }
                 ui.label(text(Type::Data, hex(c)));
@@ -1074,7 +1187,7 @@ fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: cra
             });
             let mut v = amount * 100.0;
             row(ui, tr!("Tint amount"), |ui| {
-                if a11y::slider(ui, &mut v, 0.0..=100.0, tr!("Tint amount"), pct).changed() {
+                if a11y::slider(ui, &mut v, 0.0..=100.0, &of.name(tr!("Tint amount")), pct).changed() {
                     set(app, json!({"tint_amount": v}));
                 }
                 mixed(ui, m.tint_amount);
@@ -1088,10 +1201,10 @@ fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: cra
                 let mut mv = t.mul.get(i).copied().unwrap_or(1.0) * 100.0;
                 let mut ov = t.add.get(i).copied().unwrap_or(0.0) * 255.0;
                 row(ui, label, |ui| {
-                    if ui.add(egui::DragValue::new(&mut mv).suffix(" %").speed(0.5).range(-100.0..=100.0).max_decimals(0)).named(mul_name).changed() {
+                    if ui.add(egui::DragValue::new(&mut mv).suffix(" %").speed(0.5).range(-100.0..=100.0).max_decimals(0)).named(&of.name(mul_name)).changed() {
                         set(app, json!({format!("{key}_multiplier"): mv}));
                     }
-                    if ui.add(egui::DragValue::new(&mut ov).custom_formatter(|v, _| format!("{v:+.0}")).speed(1.0).range(-255.0..=255.0).max_decimals(0)).named(off_name).changed() {
+                    if ui.add(egui::DragValue::new(&mut ov).custom_formatter(|v, _| format!("{v:+.0}")).speed(1.0).range(-255.0..=255.0).max_decimals(0)).named(&of.name(off_name)).changed() {
                         set(app, json!({format!("{key}_offset"): ov}));
                     }
                     mixed(ui, m.advanced.get(i).copied().unwrap_or(false) || m.advanced.get(i + 4).copied().unwrap_or(false));
@@ -1115,8 +1228,8 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
         if let ElementKind::Symbol { symbol, filters, blend, .. } = &e.kind
             && app.s.doc.symbol(*symbol).is_some_and(|x| x.kind != SymbolKind::Graphic)
         {
-            filter_rows(app, ui, filters, m.filters);
-            blend_row(app, ui, *blend, m.blend);
+            filter_rows(app, ui, filters, m.filters, EffectOf::Selection);
+            blend_row(app, ui, *blend, m.blend, EffectOf::Selection);
         }
         ui.label(text(Type::Caption, tr!("Posed by its bone: drag it with the Selection tool. Colour effect, blending and filters apply on every pose of the armature.")));
         return;
@@ -1245,15 +1358,15 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
         if let ElementKind::Symbol { symbol, filters, .. } = &e.kind
             && app.s.doc.symbol(*symbol).is_some_and(|x| x.kind != SymbolKind::Graphic)
         {
-            filter_rows(app, ui, filters, m.filters);
+            filter_rows(app, ui, filters, m.filters, EffectOf::Selection);
         }
         if let ElementKind::Text(t) = &e.kind {
-            filter_rows(app, ui, &t.filters, m.filters);
+            filter_rows(app, ui, &t.filters, m.filters, EffectOf::Selection);
         }
         if let ElementKind::Symbol { symbol, blend, .. } = &e.kind
             && app.s.doc.symbol(*symbol).is_some_and(|x| x.kind != SymbolKind::Graphic)
         {
-            blend_row(app, ui, *blend, m.blend);
+            blend_row(app, ui, *blend, m.blend, EffectOf::Selection);
         }
         if let ElementKind::Symbol { symbol, loop_mode, first_frame, .. } = &e.kind
             && let Some(sym) = app.s.doc.symbol(*symbol).map(|s| (s.kind, s.timeline.frame_count()))
@@ -1749,6 +1862,8 @@ fn instance_rows(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::Ele
 pub(crate) struct FilterNaming {
     /// The name typed so far, and the preset being renamed (`None`: saving a new one).
     pub name: Option<(String, Option<String>)>,
+    /// Whose filter rows the name is being typed in (`None`: the selection's).
+    pub of: Option<&'static str>,
 }
 
 /// Copies the session's filter presets into the preferences when a command changed them, and
@@ -1810,7 +1925,10 @@ fn filter_grip(ui: &mut egui::Ui, fname: &str, i: usize, n: usize, act: &mut Opt
 /// its grip (drag, or Alt+arrows, to reorder), its on/off switch, its name and Remove, and its
 /// values. A filter switched off keeps its values. Value changes replace the list
 /// (`element.set_filters`, one undo step per gesture); the rest are `filter.*` commands.
-fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc::FilterEntry], differs: bool) {
+///
+/// `of`: the selection's list, or a layer's or keyframe's (ADR 0141): the same rows, with the
+/// commands' `of` set and the list replaced through the layer's or keyframe's own command.
+fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc::FilterEntry], differs: bool, of: EffectOf) {
     use anicraft_engine::doc::{Filter, FilterEntry};
     // As the renderer sees them (a file may hold values or ramps a command would refuse).
     let mut list: Vec<FilterEntry> = current.iter().map(FilterEntry::sanitized).collect();
@@ -1822,7 +1940,7 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
     // The built-in presets (ADR 0099): name, what is in it, and whether the menu lists it.
     let builtin: Vec<(&'static str, String, bool)> = anicraft_engine::filter_library::BUILTIN_NAMES.into_iter().zip(anicraft_engine::filter_library::builtins().iter()).map(|(name, p)| (name, what(p), !app.s.filter_presets.is_hidden(name))).collect();
     let copied = app.s.filter_clipboard.as_ref().map_or(0, Vec::len);
-    let mut naming = app.filter_naming.name.clone();
+    let mut naming = if app.filter_naming.of == of.of() { app.filter_naming.name.clone() } else { None };
     row_prose(ui, tr!("Filters"), |ui| {
         egui::ComboBox::from_id_salt("add_filter").selected_text(if list.is_empty() { tr!("None") } else { tr!("Add filter") }).show_ui(ui, |ui| {
             for (kind, label) in Filter::KINDS {
@@ -1835,9 +1953,9 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
             }
         })
         .response
-        .set_name(tr!("Add filter"));
-        let pr = crate::timeline::icon_button(ui, tr!("Filter presets: apply, save, rename, delete, import, export"), None, Icon::Folder);
-        egui::Popup::menu(&pr).id(egui::Id::unique("anicraft.filters.presets")).show(|ui| {
+        .set_name(&of.name(tr!("Add filter")));
+        let pr = crate::timeline::icon_button(ui, &of.name(tr!("Filter presets: apply, save, rename, delete, import, export")), None, Icon::Folder);
+        egui::Popup::menu(&pr).id(of.id(egui::Id::unique("anicraft.filters.presets"))).show(|ui| {
             // The built-in presets the menu lists, then your own.
             let shown: Vec<&(&'static str, String, bool)> = builtin.iter().filter(|b| b.2).collect();
             if !shown.is_empty() {
@@ -1898,8 +2016,8 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
                 app.invoke("filter.preset_export");
             }
         });
-        let more = crate::timeline::icon_button(ui, tr!("Filter options: copy, paste, enable, disable, remove"), None, Icon::Ellipsis);
-        egui::Popup::menu(&more).id(egui::Id::unique("anicraft.filters.menu")).show(|ui| {
+        let more = crate::timeline::icon_button(ui, &of.name(tr!("Filter options: copy, paste, enable, disable, remove")), None, Icon::Ellipsis);
+        egui::Popup::menu(&more).id(of.id(egui::Id::unique("anicraft.filters.menu"))).show(|ui| {
             if ui.add_enabled(n > 0, egui::Button::new(tr!("Copy All Filters"))).clicked() {
                 act = Some(FilterAct::Copy(None));
             }
@@ -1925,7 +2043,7 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
         let mut done: Option<bool> = None;
         let rename = renaming.is_some();
         row_prose(ui, if rename { tr!("Rename") } else { tr!("Preset") }, |ui| {
-            let r = ui.add(egui::TextEdit::singleline(buf).desired_width(120.0).hint_text(tr!("Name"))).named(tr!("Filter preset name"));
+            let r = ui.add(egui::TextEdit::singleline(buf).desired_width(120.0).hint_text(tr!("Name"))).named(&of.name(tr!("Filter preset name")));
             if !r.has_focus() && !r.lost_focus() && buf.is_empty() {
                 r.request_focus();
             }
@@ -1944,7 +2062,7 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
                     Some(from) => app.run("filter.preset_rename", json!({"name": from, "to": to})).is_some(),
                     None => {
                         // Asks first when it would replace a preset of that name.
-                        app.request("filter.preset_save", json!({"name": to}));
+                        app.request("filter.preset_save", of.params(json!({"name": to})));
                         true
                     }
                 };
@@ -1956,24 +2074,29 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
             None => {}
         }
     }
-    app.filter_naming.name = naming;
+    // One name is typed at a time: in these rows, or in another list's.
+    if naming.is_some() || app.filter_naming.of == of.of() {
+        app.filter_naming = FilterNaming { name: naming, of: of.of() };
+    }
     let quality_names = [tr!("Low"), tr!("Medium"), tr!("High")];
     // Dragging a filter by its grip: which one, and where each header row starts (last frame's,
     // for the drop: rows don't move while one is dragged).
-    let drag_id = egui::Id::unique("anicraft.filters.drag");
+    let drag_id = of.id(egui::Id::unique("anicraft.filters.drag"));
     let mut dragging: Option<usize> = ui.data(|d| d.get_temp(drag_id));
     let last_tops: Vec<f32> = ui.data(|d| d.get_temp(drag_id.with("tops"))).unwrap_or_default();
     let drop_at = |y: f32| last_tops.iter().take(n).rposition(|t| y >= *t).unwrap_or(0);
     let mut tops: Vec<f32> = Vec::with_capacity(n + 1);
     let (list_left, list_w) = (ui.cursor().left(), ui.available_width());
     for (i, entry) in list.iter_mut().enumerate() {
-        // Screen readers hear which filter a value belongs to: "Drop Shadow blur X".
-        let fname = crate::i18n::t(entry.filter.label());
+        // Screen readers hear which filter a value belongs to: "Drop Shadow blur X" (and, for
+        // a layer's or keyframe's filter, that it is: "Drop Shadow (layer) blur X").
+        let shown = crate::i18n::t(entry.filter.label());
+        let fname = &of.name(shown);
         let on = entry.enabled;
         ui.push_id(("filter", i), |ui| {
             tops.push(ui.cursor().top());
             // Each filter is a card (#533) that folds to its header (#534); folding is view state.
-            let open_id = egui::Id::unique("anicraft.filters.open").with(i);
+            let open_id = of.id(egui::Id::unique("anicraft.filters.open")).with(i);
             let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(true);
             egui::Frame::new().stroke(Stroke::new(1.0, T.border)).corner_radius(T.rc()).inner_margin(egui::Margin::symmetric(4, 2)).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1988,7 +2111,7 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
                     if crate::timeline::icon_button(ui, &tip, Some(on), if on { Icon::Eye } else { Icon::EyeOff }).clicked() {
                         act = Some(FilterAct::Enable(Some(i), !on));
                     }
-                    let name = if on { text(Type::Label, fname) } else { text(Type::Label, tr!("{filter} (off)", filter = fname)).color(T.text_faint) };
+                    let name = if on { text(Type::Label, shown) } else { text(Type::Label, tr!("{filter} (off)", filter = shown)).color(T.text_faint) };
                     ui.label(name);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if crate::timeline::icon_button(ui, &tr!("Remove {filter}", filter = fname), None, Icon::Trash).clicked() {
@@ -2139,25 +2262,25 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
     if let Some(a) = act {
         match a {
             FilterAct::Move(from, to) => {
-                app.run("filter.move", json!({"from": from, "to": to}));
+                app.run("filter.move", of.params(json!({"from": from, "to": to})));
             }
             FilterAct::Enable(index, on) => {
-                app.run("filter.enable", json!({"index": index, "enabled": on}));
+                app.run("filter.enable", of.params(json!({"index": index, "enabled": on})));
             }
             FilterAct::Remove(index) => {
-                app.run("filter.remove", json!({"index": index}));
+                app.run("filter.remove", of.params(json!({"index": index})));
             }
             FilterAct::Copy(index) => {
-                if let Some(v) = app.run("filter.copy", json!({"index": index})) {
+                if let Some(v) = app.run("filter.copy", of.params(json!({"index": index}))) {
                     let k = v["copied"].as_u64().unwrap_or(0);
                     app.status_ok(trn!("Copied {n} filter.", "Copied {n} filters.", k, n = k));
                 }
             }
             FilterAct::Paste => {
-                app.run("filter.paste", json!({}));
+                app.run("filter.paste", of.params(json!({})));
             }
             FilterAct::Apply(name) => {
-                app.run("filter.preset_apply", json!({"name": name}));
+                app.run("filter.preset_apply", of.params(json!({"name": name})));
             }
             FilterAct::Delete(name) => app.request("filter.preset_delete", json!({"name": name})),
             FilterAct::Hide(name, hidden) => {
@@ -2169,7 +2292,7 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
     if let Some(label) = changed
         && let Ok(v) = serde_json::to_value(&list)
     {
-        live(app, label, "element.set_filters", json!({"filters": v}));
+        live(app, label, if of.of().is_some() { of.command() } else { "element.set_filters" }, json!({"filters": v}));
     }
 }
 
@@ -3149,8 +3272,22 @@ fn sound_rows(app: &mut App, ui: &mut egui::Ui, current: Option<anicraft_engine:
         })
         .response
         .set_name(tr!("Sound effect"));
-        if ui.small_button(tr!("Edit…")).on_hover_text(tr!("Edit Envelope: the volume of each channel over the sound's time")).named(tr!("Edit sound envelope")).clicked() {
+        if ui.small_button(tr!("Edit…")).on_hover_text(tr!("Edit Envelope: the volume of each channel over the sound's time, and its in and out points")).named(tr!("Edit sound envelope")).clicked() {
             crate::envelope::open(app);
+        }
+    });
+    // The part of the sound it plays (ADR 0140), and Split Audio at the playhead.
+    row_prose(ui, tr!("Plays"), |ui| {
+        let part = app.s.doc.sound(f.sound).map(|x| (f.window(x.frames), f64::from(x.rate.max(1)), x.frames));
+        let shown = match part {
+            Some(((first, len), rate, total)) if (first, len) != (0, total) => tr!("{from} s to {to} s", from = format!("{:.2}", first as f64 / rate), to = format!("{:.2}", (first + len) as f64 / rate)),
+            _ => tr!("All of it").to_string(),
+        };
+        ui.label(text(Type::Body, shown)).on_hover_text(tr!("The sound's in and out points: set them in Edit Envelope"));
+        let can = crate::menus::enabled(app, "sound.split");
+        let tip = if can { tr!("Cut the sound at the playhead into two keyframes, each with its own sound settings") } else { tr!("Put the playhead inside a Stream sound, after its first frame") };
+        if ui.add_enabled(can, egui::Button::new(tr!("Split Audio")).small()).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+            app.run("sound.split", json!({}));
         }
     });
     // What the sound can drive (ADR 0114): an object's property by its loudness, or a mouth.
@@ -3178,6 +3315,10 @@ pub(crate) fn stroke_only(tool: Tool) -> bool {
 fn tool_props(app: &mut App, ui: &mut egui::Ui) {
     if app.tool == Tool::Eraser {
         eraser_props(app, ui);
+        return;
+    }
+    if app.tool == Tool::Lasso {
+        crate::lasso::props(app, ui);
         return;
     }
     if app.tool == Tool::Text {
@@ -3274,6 +3415,7 @@ fn tool_props(app: &mut App, ui: &mut egui::Ui) {
             ui.add(egui::DragValue::new(&mut app.rect_radius).suffix(" px").range(0.0..=500.0)).set_name(tr!("Corner radius"));
         }),
         Tool::Star => polystar_props(app, ui),
+        Tool::RectPrimitive | Tool::OvalPrimitive => crate::primitives::tool_rows(app, ui),
         Tool::PaintBucket => row_prose(ui, tr!("Gap size"), |ui| {
             egui::ComboBox::from_id_salt("bucket_gap").width(crate::theme::fit(ui, 170.0)).selected_text(crate::i18n::t(app.bucket_gap.label())).show_ui(ui, |ui| {
                 for g in crate::app::GapSize::ALL {

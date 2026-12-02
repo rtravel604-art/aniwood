@@ -702,7 +702,7 @@ fn optimize_at_zero_strength_does_not_charge_shape_budget() {
                 name: String::new(),
                 transform: Affine::translate((i % 50) as f32 * 5.0, (i / 50) as f32 * 5.0),
                 color: Default::default(),
-                kind: ElementKind::Shape(Shape { path: line.clone(), fill: None, stroke: stroke.clone(), fill_rule: FillRule::default(), merge: false, warp: None }),
+                kind: ElementKind::Shape(Shape { path: line.clone(), fill: None, stroke: stroke.clone(), fill_rule: FillRule::default(), merge: false, warp: None, primitive: None }),
             }));
         }
     }

@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Lasso Selection",
             "",
             None,
-            "{points: [[x, y], ..] (a loop in stage coordinates, closed automatically; 3..=10000 points, refuse more; self-intersecting loops use the even-odd rule), add?: bool} the Lasso, on every visible, unlocked layer: the parts of raw fills and strokes inside the loop (cut at its edges, per layer) and the objects whose bounding box (all four corners, with no loop edge crossing its interior) lies wholly inside it; fewer than 3 distinct points or zero area behaves like a zero-size marquee",
+            "{points: [[x, y], ..] (a loop in stage coordinates, closed automatically; 3..=10000 points, refuse more; self-intersecting loops use the even-odd rule; the Lasso's Polygon mode sends its corners), add?: bool} → {selected, cut, whole: raw shapes the loop crosses that were selected whole because they could not be cut (too much to cut at once, or on a frame a tween draws)}. The Lasso, on every visible, unlocked layer: the parts of raw fills and strokes inside the loop (cut at its edges, per layer) and the objects whose bounding box (all four corners, with no loop edge crossing its interior) lies wholly inside it; fewer than 3 distinct points or zero area behaves like a zero-size marquee",
             true,
             select_area,
         ),
@@ -656,7 +656,7 @@ fn select_rect(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // What each layer has under the marquee, from one display list: taken whole, or (raw
     // shapes partly under it) cut.
-    let mut found: Vec<(LayerId, Vec<ElementId>, Vec<ElementId>)> = Vec::new();
+    let mut found: Found = Vec::new();
     let layers: Vec<LayerId> = s.timeline().layers.iter().map(|l| l.id).filter(|l| s.gathers(*l)).collect();
     for l in layers {
         let (mut picked, mut partial) = (Vec::new(), Vec::new());
@@ -957,7 +957,7 @@ fn select_area(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     cutter.close();
-    let mut found: Vec<(LayerId, Vec<ElementId>, Vec<ElementId>)> = Vec::new();
+    let mut found: Found = Vec::new();
     let layers: Vec<LayerId> = s.timeline().layers.iter().map(|l| l.id).filter(|l| s.gathers(*l)).collect();
     for l in layers {
         let (mut picked, mut partial) = (Vec::new(), Vec::new());
@@ -978,12 +978,24 @@ fn select_area(s: &mut Session, p: &Value) -> Result<Value> {
             found.push((l, picked, partial));
         }
     }
-    let mut cut = 0;
+    let (cut, whole) = select_cut(s, found, &cutter)?;
+    Ok(json!({"selected": s.selection.id_list(), "cut": cut, "whole": whole}))
+}
+
+/// On each layer: the objects to select as they are, and the raw shapes to cut.
+pub(crate) type Found = Vec<(LayerId, Vec<ElementId>, Vec<ElementId>)>;
+
+/// Selects what `found` lists, cutting its raw shapes along `cutter` (an area filled even-odd)
+/// and keeping the parts inside. The cut is provisional, as the marquee's is: deselecting heals
+/// it. Returns how many pieces were cut out and how many shapes were selected whole instead.
+pub(crate) fn select_cut(s: &mut Session, found: Found, cutter: &Path) -> Result<(usize, usize)> {
+    let (mut cut, mut whole) = (0, 0);
     let (mut origin, mut inside): (CutOrigin, Vec<ElementId>) = (Vec::new(), Vec::new());
     let mut hit: Vec<LayerId> = Vec::new();
     for (l, picked, partial) in found {
-        let (n, o, i, took) = s.with_layer(l, |s| lasso_layer(s, &cutter, picked, &partial))?;
+        let (n, o, i, took, w) = s.with_layer(l, |s| lasso_layer(s, cutter, picked, &partial))?;
         cut += n;
+        whole += w;
         origin.extend(o);
         inside.extend(i);
         if took {
@@ -998,14 +1010,14 @@ fn select_area(s: &mut Session, p: &Value) -> Result<Value> {
     {
         s.layer = top;
     }
-    Ok(json!({"selected": s.selection.id_list(), "cut": cut}))
+    Ok((cut, whole))
 }
 
 /// Polygon variant of [`marquee_layer`]: raw shapes partly under `cutter` are cut along it and
 /// the parts inside (even-odd) are selected; `picked` (wholly inside) are selected as-is.
-fn lasso_layer(s: &mut Session, cutter: &Path, mut picked: Vec<ElementId>, partial: &[ElementId]) -> Result<(usize, CutOrigin, Vec<ElementId>, bool)> {
+fn lasso_layer(s: &mut Session, cutter: &Path, mut picked: Vec<ElementId>, partial: &[ElementId]) -> Result<(usize, CutOrigin, Vec<ElementId>, bool, usize)> {
     let here = s.layer;
-    let mut cut = 0;
+    let (mut cut, mut whole) = (0, 0);
     let (mut origin, mut inside_all) = (Vec::new(), Vec::new());
     if !partial.is_empty() && on_editable_key(s) {
         let kf = s.editable_keyframe()?;
@@ -1027,15 +1039,20 @@ fn lasso_layer(s: &mut Session, cutter: &Path, mut picked: Vec<ElementId>, parti
             }
             // Only their bounds reached the loop's box: nothing of them lies inside the loop.
             Some(_) => {}
-            // Too complex to cut at once: select them whole.
-            None => picked.extend(partial.iter().copied()),
+            // Too complex to cut at once: select them whole, and say so.
+            None => {
+                whole = partial.len();
+                picked.extend(partial.iter().copied());
+            }
         }
     } else {
+        // A frame a tween draws has nothing to cut.
+        whole = partial.len();
         picked.extend(partial.iter().copied());
     }
     let took = !picked.is_empty();
     s.selection.extend_on(here, picked);
-    Ok((cut, origin, inside_all, took))
+    Ok((cut, origin, inside_all, took, whole))
 }
 
 // ----- merging again ----------------------------------------------------------------------------

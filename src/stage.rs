@@ -462,8 +462,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             _ if pen_hot.is_some() => CursorIcon::Copy,
             Tool::Width => crate::widthtool::cursor(app, pointer, xf),
             Tool::GradientTransform => crate::gradient_tool::cursor(app, pointer, xf),
-            Tool::Transform if matches!(app.drag, Drag::Envelope { .. }) => CursorIcon::Grabbing,
-            Tool::Transform if app.drag == Drag::None && pointer.is_some_and(|p| crate::shape_envelope::over_handle(app, xf, p)) => CursorIcon::Grab,
+            Tool::Transform if matches!(app.drag, Drag::Envelope { .. } | Drag::Distort { .. }) => CursorIcon::Grabbing,
+            Tool::Transform if app.drag == Drag::None && pointer.is_some_and(|p| crate::shape_envelope::over_handle(app, xf, p) || crate::shape_distort::over_handle(app, xf, p)) => CursorIcon::Grab,
             Tool::Transform => {
                 let zone = match app.drag {
                     Drag::Transform { kind, .. } | Drag::MultiTransform { kind, .. } => Some(kind),
@@ -487,7 +487,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     None => CursorIcon::Default,
                 }
             }
-            Tool::Lasso | Tool::Rect | Tool::Oval | Tool::Star | Tool::Line | Tool::Pen | Tool::Pencil | Tool::Brush | Tool::PaintBrush | Tool::Eraser | Tool::PaintBucket | Tool::InkBottle | Tool::Eyedropper | Tool::Bone | Tool::Bind | Tool::Warp => CursorIcon::Crosshair,
+            Tool::Lasso | Tool::Rect | Tool::Oval | Tool::RectPrimitive | Tool::OvalPrimitive | Tool::Star | Tool::Line | Tool::Pen | Tool::Pencil | Tool::Brush | Tool::PaintBrush | Tool::Eraser | Tool::PaintBucket | Tool::InkBottle | Tool::Eyedropper | Tool::Bone | Tool::Bind | Tool::Warp => CursorIcon::Crosshair,
             Tool::Text => CursorIcon::Text,
             Tool::Zoom => {
                 if alt {
@@ -550,6 +550,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 // Free Transform's handles transform it all about one pivot (ADR 0051).
                 // An open envelope's handles (ADR 0080).
                 Tool::Transform if !multi && let Some(d) = crate::shape_envelope::drag_start(app, xf, press) => d,
+                // An open distortion's handles (ADR 0142).
+                Tool::Transform if !multi && let Some(d) = crate::shape_distort::drag_start(app, xf, press) => d,
                 Tool::Transform if multi && let (Some(kind), Some(bounds)) = (sel_rect.and_then(|r| xf_zone(r, press)), sel_bounds) => {
                     app.s.begin_gesture(tr_noop!("Free Transform"));
                     Drag::MultiTransform { kind, start: sp, bounds, applied: Affine::IDENTITY }
@@ -592,10 +594,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
                 Tool::Subselect => crate::pathtools::subselect_drag_start(app, press, shift, alt, xf),
-                Tool::Lasso => {
+                Tool::Lasso if app.lasso_mode == crate::lasso::Mode::Freehand => {
                     app.lasso = vec![to_v(sp)];
                     Drag::Lasso
                 }
+                // Polygon and the Magic Wand work by clicks (ADR 0142).
+                Tool::Lasso => Drag::None,
                 Tool::Bone => crate::bone_tool::drag_start(app, xf, press),
                 Tool::Bind => crate::bind_tool::drag_start(app, xf, press),
                 Tool::Warp => crate::warp_tool::drag_start(app, xf, press),
@@ -610,7 +614,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 Tool::Eraser if !app.eraser.faucet => crate::erasertool::start(app, to_v(sp)),
                 Tool::Pen | Tool::Text | Tool::PaintBucket | Tool::InkBottle | Tool::Eyedropper | Tool::Eraser => Drag::None,
                 // The press snaps to points, lines and fill edges (ADR 0045).
-                Tool::Rect | Tool::Oval | Tool::Star | Tool::Line => {
+                Tool::Rect | Tool::Oval | Tool::RectPrimitive | Tool::OvalPrimitive | Tool::Star | Tool::Line => {
                     let start = snap_draw(app, sp, zoom);
                     Drag::Shape { start, cur: start }
                 }
@@ -804,6 +808,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let d = *d;
                 crate::shape_envelope::drag_to(app, d, to_v(c));
             }
+            (d @ Drag::Distort { .. }, Some(c)) => {
+                let d = *d;
+                crate::shape_distort::drag_to(app, d, to_v(c), shift);
+            }
             (Drag::Pencil, Some(c)) => crate::pathtools::pencil_sample(app, to_v(c), xf),
             (Drag::Brush, Some(c)) => crate::brushtool::sample(app, to_v(c), pressure, xf, now),
             (Drag::Eraser, Some(c)) => crate::brushtool::sample(app, to_v(c), None, xf, now),
@@ -823,6 +831,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.lasso.clear();
         app.drag = Drag::None;
     }
+    // A polygon in progress: Enter closes it, Backspace takes a corner back, Esc cancels.
+    crate::lasso::keys(app, ui, shift, multi);
 
     if resp.drag_stopped() {
         match app.drag {
@@ -837,6 +847,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             Drag::Width { .. } => crate::widthtool::drag_end(app),
             Drag::Gradient { .. } => crate::gradient_tool::drag_end(app),
             Drag::Envelope { .. } => crate::shape_envelope::drag_end(app),
+            Drag::Distort { .. } => crate::shape_distort::drag_end(app),
             Drag::MotionPath { .. } => crate::motion_path::drag_end(app),
             Drag::PointMarquee { start, cur } => crate::pathtools::marquee_points(app, start, cur, shift),
             Drag::BindMarquee { start, cur } => crate::bind_tool::drag_end(app, start, cur, shift, command),
@@ -867,7 +878,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 if multi {
                     app.onion_ui.sel.clear();
                 }
-                app.run("raw.select_area", json!({"points": points, "add": shift}));
+                if let Some(v) = app.run("raw.select_area", json!({"points": points, "add": shift})) {
+                    crate::lasso::report(app, &v);
+                }
             }
             Drag::Shape { start, cur } => create_shape(app, start, cur, shift, alt),
             Drag::Pan | Drag::None | Drag::CameraWheel { .. } => {}
@@ -946,12 +959,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     app.bone_sel = None;
                     app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": shift}));
                 }
-                Tool::Lasso if !panning => {
-                    if multi && !shift {
-                        app.onion_ui.sel.clear();
-                    }
-                    app.run("raw.select_area", json!({"points": [], "add": shift}));
-                }
+                // Nothing (freehand), a polygon's corner, or the Magic Wand (ADR 0142).
+                Tool::Lasso if !panning => crate::lasso::click(app, to_v(sp), xf, shift, multi),
                 Tool::Zoom => {
                     app.zoom_by(canvas, p, if alt { 0.5 } else { 2.0 }, ppp);
                 }
@@ -1058,7 +1067,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
             ui.separator();
-            for id in ["modify.convert_to_symbol", "modify.break_apart", "modify.group", "modify.ungroup"] {
+            for id in ["modify.convert_to_symbol", "modify.break_apart", "modify.break_apart_to_layers", "modify.distribute_to_layers", "modify.distribute_to_keyframes", "modify.group", "modify.ungroup"] {
                 crate::menus::cmd_item(app, ui, id);
             }
             // Modify › Combine Objects (ADR 0073), as in Animate's menu.
@@ -1363,7 +1372,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
     let transforming = app.tool == Tool::Transform;
     // An open envelope (ADR 0080) shows its mesh instead of boxes.
-    let enveloped = crate::shape_envelope::shown(app).is_some();
+    let enveloped = crate::shape_envelope::shown(app).is_some() || crate::shape_distort::shown(app).is_some();
     // Selected raw fills and strokes (ADRs 0031, 0041) show an
     // Animate-style stipple overlay instead of a bounding box.
     if show_edges && matches!(app.tool, Tool::Select | Tool::Lasso) && !preview {
@@ -1561,6 +1570,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     crate::widthtool::draw_overlay(app, &painter, xf, pointer.filter(|p| canvas.contains(*p)));
     crate::gradient_tool::draw_overlay(app, &painter, xf, pointer.filter(|p| canvas.contains(*p) && !panning));
     crate::shape_envelope::draw_overlay(app, &painter, xf, pointer.filter(|p| canvas.contains(*p) && !panning));
+    crate::shape_distort::draw_overlay(app, &painter, xf, pointer.filter(|p| canvas.contains(*p) && !panning));
+    crate::lasso::draw_overlay(app, &painter, xf, pointer.filter(|p| canvas.contains(*p) && !panning));
     // Strokes on their way into the document (ADR 0129), under the one in hand.
     crate::ink::draw(app, &painter, xf);
     crate::brushtool::draw_overlay(app, &painter, xf, pointer.filter(|p| canvas.contains(*p) && !panning && !paused));
@@ -1599,7 +1610,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         _ => {}
     }
     // The drawing tools show where a press would start, snapped (ADR 0045).
-    let draws = matches!(app.tool, Tool::Line | Tool::Rect | Tool::Oval | Tool::Star | Tool::Pen) && !panning && !paused && app.pen.as_ref().is_none_or(|p| !p.dragging);
+    let draws = matches!(app.tool, Tool::Line | Tool::Rect | Tool::Oval | Tool::RectPrimitive | Tool::OvalPrimitive | Tool::Star | Tool::Pen) && !panning && !paused && app.pen.as_ref().is_none_or(|p| !p.dragging);
     if draws && app.drag == Drag::None {
         match pointer.filter(|p| canvas.contains(*p) && resp.hovered()) {
             Some(p) => {
@@ -5123,7 +5134,7 @@ fn constrain(tool: Tool, start: Pos2, cur: Pos2, shift: bool) -> Pos2 {
 fn shape_box(tool: Tool, start: Pos2, cur: Pos2, shift: bool, alt: bool) -> (Pos2, egui::Vec2) {
     let end = constrain(tool, start, cur, shift);
     let d = end - start;
-    let (a, b) = if alt && matches!(tool, Tool::Rect | Tool::Oval) {
+    let (a, b) = if alt && tool.draws_box() {
         (start - d, start + d)
     } else {
         (start, end)
@@ -5146,6 +5157,12 @@ fn create_shape(app: &mut App, start: Pos2, cur: Pos2, shift: bool, alt: bool) {
         Tool::Oval => {
             let (origin, size) = shape_box(app.tool, start, cur, shift, alt);
             app.draw("draw.ellipse", json!({"x": origin.x, "y": origin.y, "w": size.x, "h": size.y}));
+        }
+        Tool::RectPrimitive | Tool::OvalPrimitive => {
+            let (origin, size) = shape_box(app.tool, start, cur, shift, alt);
+            if let Some((id, p)) = app.primitives.draw(app.tool, origin.x, origin.y, size.x, size.y) {
+                app.draw(id, p);
+            }
         }
         Tool::Star => {
             let mut p = app.polystar.params();
@@ -5185,6 +5202,18 @@ fn draw_preview(app: &App, painter: &egui::Painter, start: Pos2, cur: Pos2, shif
                 })
                 .collect();
             painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
+        }
+        Tool::RectPrimitive | Tool::OvalPrimitive => {
+            // The outline the command will draw, from the tool's options (ADR 0142).
+            let (origin, size) = shape_box(app.tool, start, cur, shift, alt);
+            let centre = origin + size * 0.5;
+            if let Some(prim) = app.primitives.primitive(app.tool, size.x, size.y) {
+                let place = Affine::translate(centre.x, centre.y);
+                for pl in prim.path().flatten(&place, 0.5 / zoom.max(1e-3)) {
+                    let pts: Vec<Pos2> = pl.points.iter().map(|v| screen(Pos2::new(v.x, v.y))).collect();
+                    painter.add(if pl.closed { egui::Shape::closed_line(pts, stroke) } else { egui::Shape::line(pts, stroke) });
+                }
+            }
         }
         Tool::Star => {
             // The same corners the command draws (ADR 0080).

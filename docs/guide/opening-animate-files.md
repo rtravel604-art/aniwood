@@ -117,8 +117,7 @@ These come across, but look a little different from Animate, and the report coun
 * Sounds in formats AniCraft doesn't decode (AIFF, compressed WAV such as ADPCM, FLAC, AAC);
   convert them to WAV, Ogg or MP3 and import them again (**File › Import › Import to
   Library**).
-* Sound in and out points (the sounds play whole), and sound effect names AniCraft doesn't know
-  (played without an effect).
+* Sound effect names AniCraft doesn't know (played without an effect).
 * **Video playback.** Videos other than Screen Video (Sorenson H.263, On2 VP6, H.264, linked
   MPEG-4 files) are named in the report, not shown; their instances are left out.
 * Frame comments, and linkage classes on bitmaps and sounds.

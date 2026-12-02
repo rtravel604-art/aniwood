@@ -50,10 +50,21 @@ pub struct ColorMixed {
 }
 
 fn color_mixed(all: &[Arc<Element>]) -> ColorMixed {
+    colors_mixed(&all.iter().map(|e| e.color).collect::<Vec<_>>())
+}
+
+/// Which rows of a layer's or keyframe's effects differ across several layers (ADR 0141): the
+/// colour effect's rows, the blend mode, and the filters.
+pub fn effects_mixed(all: &[anicraft_engine::doc::Effects]) -> (ColorMixed, bool, bool) {
+    (colors_mixed(&all.iter().map(|e| e.color).collect::<Vec<_>>()), differ(all.iter().map(|e| e.blend)), differ(all.iter().map(|e| &e.filters)))
+}
+
+/// [`ColorMixed`] of colour effects, the first one's style deciding which rows show.
+pub fn colors_mixed(all: &[ColorEffect]) -> ColorMixed {
     let Some(first) = all.first() else { return ColorMixed::default() };
-    let style = first.color.style();
-    let seen: Vec<ColorEffect> = all.iter().map(|e| e.color.to_style(style)).collect();
-    let mut m = ColorMixed { style: differ(all.iter().map(|e| e.color.style())), ..ColorMixed::default() };
+    let style = first.style();
+    let seen: Vec<ColorEffect> = all.iter().map(|c| c.to_style(style)).collect();
+    let mut m = ColorMixed { style: differ(all.iter().map(ColorEffect::style)), ..ColorMixed::default() };
     match style {
         anicraft_engine::doc::ColorStyle::None => {}
         anicraft_engine::doc::ColorStyle::Alpha => m.alpha = differ_f32(seen.iter().map(ColorEffect::alpha)),

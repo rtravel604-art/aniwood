@@ -443,7 +443,7 @@ impl MenuKeys {
     }
 }
 
-fn enabled(app: &App, id: &str) -> bool {
+pub(crate) fn enabled(app: &App, id: &str) -> bool {
     // With Edit Multiple Frames on, the selection is on several keyframes (ADR 0051).
     if let Some(on) = crate::onion::enabled(app, id) {
         return on;
@@ -457,7 +457,16 @@ fn enabled(app: &App, id: &str) -> bool {
         "modify.lines_to_fills" => selected_shape(app, |sh| sh.stroke.is_some()),
         "modify.expand_fill" => selected_shape(app, |sh| sh.fill.is_some()),
         "modify.soften_fill_edges" => selected_shape(app, |sh| sh.fill.as_ref().is_some_and(|f| !matches!(f, anicraft_engine::doc::Paint::Bitmap { .. }))),
-        "modify.smooth" | "modify.straighten" | "modify.optimize" => selected_shape(app, |sh| sh.warp.is_none()),
+        "modify.smooth" | "modify.straighten" | "modify.advanced_smooth" | "modify.advanced_straighten" | "modify.optimize" => selected_shape(app, |sh| sh.warp.is_none()),
+        // Envelope and Distort bend shapes and drawing objects (ADR 0080, 0142).
+        "modify.distort" => selected_shape(app, |sh| sh.warp.is_none()),
+        // The timeline and symbol commands of ADR 0140: what each has to act on.
+        "timeline.reverse_frames" => crate::timeline::has_frame_ops(app, false),
+        "timeline.convert_to_frame_by_frame" => crate::timeline::has_frame_ops(app, true),
+        "modify.distribute_to_keyframes" => app.s.selection.len() > 1,
+        "modify.break_apart_to_layers" => matches!(app.s.selected_elements().as_slice(), [(_, e)] if matches!(e.kind, anicraft_engine::doc::ElementKind::Symbol { .. })),
+        // Split Audio cuts the Stream sound under the playhead, past its first frame (ADR 0140).
+        "sound.split" => app.s.active_layer().and_then(|l| l.keyframe_at(app.s.frame)).is_some_and(|k| app.s.frame > k.start && k.sound.as_ref().is_some_and(|f| f.sync == anicraft_engine::doc::SoundSync::Stream)),
         // Convert Audio to Keyframes and Auto Lip-Sync read a sound on this timeline (ADR 0114).
         "sound.to_keyframes" | "sound.lip_sync" => app.s.timeline().layers.iter().any(|l| l.has_sounds()),
         // Data bindings (ADR 0118): one instance and a table to bind; bindings to remove or bake.

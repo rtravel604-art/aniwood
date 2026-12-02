@@ -348,6 +348,42 @@ fn optimize_subpath(sub: &Subpath, tolerance: f32) -> Subpath {
 /// tangents and merges adjacent segments whose combined curve stays within a small tolerance.
 /// Open endpoints stay put and closed subpaths stay closed.
 pub fn smooth(path: &Path, strength: f32) -> Path {
+    smooth_where(path, strength, SmoothAngles::default())
+}
+
+/// Which corners Advanced Smooth changes (ADR 0142), by the angle between the two segments that
+/// meet there: 180° is a point the outline runs straight through, 0° one where it turns right
+/// back. A corner is smoothed when its angle is at most `below` or at least `above`; with
+/// neither set every corner is (plain [`smooth`]). The others keep their place and their handles.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SmoothAngles {
+    pub below: Option<f32>,
+    pub above: Option<f32>,
+}
+
+impl SmoothAngles {
+    fn all(&self) -> bool {
+        self.below.is_none() && self.above.is_none()
+    }
+    fn takes(&self, angle: f32) -> bool {
+        self.all() || self.below.is_some_and(|b| angle <= b) || self.above.is_some_and(|a| angle >= a)
+    }
+}
+
+/// The angle in degrees between the segment arriving at a point and the one leaving it.
+fn corner_angle(arriving: &[Vec2; 4], leaving: &[Vec2; 4]) -> f32 {
+    // A handle on its anchor says nothing: look to the next control point.
+    let dir = |from: Vec2, to: [Vec2; 3]| to.into_iter().map(|p| p - from).find(|d| d.length() > LINK_EPS).map_or(Vec2::ZERO, Vec2::normalized);
+    let back = dir(arriving[3], [arriving[2], arriving[1], arriving[0]]);
+    let on = dir(leaving[0], [leaving[1], leaving[2], leaving[3]]);
+    if back == Vec2::ZERO || on == Vec2::ZERO {
+        return 180.0;
+    }
+    back.cross(on).atan2(back.dot(on)).abs().to_degrees()
+}
+
+/// [`smooth`], on the corners `angles` takes only.
+pub fn smooth_where(path: &Path, strength: f32, angles: SmoothAngles) -> Path {
     if path.is_empty() {
         return Path::new();
     }
@@ -357,18 +393,22 @@ pub fn smooth(path: &Path, strength: f32) -> Path {
     let s = strength.clamp(0.0, 1.0);
     let mut out = Path::new();
     for sub in extract_subpaths(path) {
-        let smoothed = smooth_subpath(&sub, s);
+        let smoothed = smooth_subpath(&sub, s, angles);
         smoothed.emit(&mut out);
     }
     out
 }
 
-fn smooth_subpath(sub: &Subpath, s: f32) -> Subpath {
+fn smooth_subpath(sub: &Subpath, s: f32, angles: SmoothAngles) -> Subpath {
     if sub.segs.is_empty() || sub.segs.len() > MAX_SUBPATH_SEGS {
         return Subpath { start: sub.start, segs: sub.segs.clone(), closed: sub.closed };
     }
     let cubics: Vec<[Vec2; 4]> = sub.segs.iter().map(|seg| seg.to_cubic()).collect();
     if !sub.closed && cubics.len() == 1 {
+        // One segment has no corner to choose by its angle.
+        if !angles.all() {
+            return Subpath { start: sub.start, segs: sub.segs.clone(), closed: false };
+        }
         let [p0, c1, c2, p3] = cubics[0];
         let pull = 0.15 * s;
         let nc = [p0, c1.lerp(p0.lerp(p3, 1.0 / 3.0), pull), c2.lerp(p0.lerp(p3, 2.0 / 3.0), pull), p3];
@@ -386,26 +426,37 @@ fn smooth_subpath(sub: &Subpath, s: f32) -> Subpath {
     if !sub.closed {
         anchors.push(cubics[m - 1][3]);
     }
+    // Which anchors are smoothed: all of them, or the corners whose angle was asked for (an
+    // open outline's ends never move).
+    let mut on: Vec<bool> = (0..n).map(|i| angles.all() || ((sub.closed || (i > 0 && i + 1 < n)) && angles.takes(corner_angle(&cubics[(i + m - 1) % m], &cubics[i % m])))).collect();
+    if !on.contains(&true) {
+        return Subpath { start: sub.start, segs: sub.segs.clone(), closed: sub.closed };
+    }
+    // An open outline's ends stay put; each one's handle follows the corner next to it.
+    if !sub.closed && n >= 3 {
+        on[0] = on[1];
+        on[n - 1] = on[n - 2];
+    }
     // 1. Move each interior (or closed, for 3+ anchors) anchor toward the average of its neighbours.
     let w = 0.5 * s;
     let mut moved = anchors.clone();
     if sub.closed {
         if n > 2 {
-            for i in 0..n {
+            for i in (0..n).filter(|&i| on[i]) {
                 let prev = anchors[(i + n - 1) % n];
                 let next = anchors[(i + 1) % n];
                 moved[i] = anchors[i].lerp((prev + next) * 0.5, w);
             }
         }
     } else {
-        for i in 1..n - 1 {
+        for i in (1..n - 1).filter(|&i| on[i]) {
             let prev = anchors[i - 1];
             let next = anchors[i + 1];
             moved[i] = anchors[i].lerp((prev + next) * 0.5, w);
         }
     }
     // 2. Carry existing handles with their anchors and blend toward smooth collinear tangents.
-    let mut next_cubics: Vec<[Vec2; 4]> = Vec::with_capacity(m);
+    let mut next_cubics: Vec<([Vec2; 4], usize)> = Vec::with_capacity(m);
     for i in 0..m {
         let j = if sub.closed { (i + 1) % n } else { i + 1 };
         let (a0, a1) = (moved[i], moved[j]);
@@ -438,10 +489,11 @@ fn smooth_subpath(sub: &Subpath, s: f32) -> Subpath {
             };
             (tc1, tc2)
         };
-        let c1 = carried_c1.lerp(target_c1, s);
-        let c2 = carried_c2.lerp(target_c2, s);
+        // A corner that isn't smoothed keeps its handles as they were.
+        let c1 = if on[i] { carried_c1.lerp(target_c1, s) } else { carried_c1 };
+        let c2 = if on[j] { carried_c2.lerp(target_c2, s) } else { carried_c2 };
         if a0.is_finite() && c1.is_finite() && c2.is_finite() && a1.is_finite() {
-            next_cubics.push([a0, c1, c2, a1]);
+            next_cubics.push(([a0, c1, c2, a1], i));
         }
     }
     // 3. Merge adjacent smooth segments when a single cubic stays within a gentle tolerance.
@@ -450,8 +502,11 @@ fn smooth_subpath(sub: &Subpath, s: f32) -> Subpath {
     let min_segs = if sub.closed { 2 } else { 1 };
     let mut merged: Vec<[Vec2; 4]> = Vec::with_capacity(next_cubics.len());
     let mut remaining = next_cubics.len();
-    for seg in next_cubics {
+    let first_anchor = next_cubics.first().map_or(0, |c| c.1);
+    for (seg, anchor) in next_cubics {
+        // Two segments become one only across a corner that is smoothed.
         if remaining > min_segs
+            && on[anchor]
             && let Some(prev) = merged.last_mut()
             && let Some(one) = merge_cubics(*prev, seg)
             && cubic_pair_error(prev, &seg, &one) <= merge_tol
@@ -462,7 +517,7 @@ fn smooth_subpath(sub: &Subpath, s: f32) -> Subpath {
         }
         merged.push(seg);
     }
-    if sub.closed && merged.len() > min_segs {
+    if sub.closed && merged.len() > min_segs && on[first_anchor] {
         let last_idx = merged.len() - 1;
         if let Some(one) = merge_cubics(merged[last_idx], merged[0])
             && cubic_pair_error(&merged[last_idx], &merged[0], &one) <= merge_tol
@@ -596,6 +651,53 @@ fn straighten_subpath(sub: &Subpath, s: f32) -> Subpath {
         }
     }
     cand
+}
+
+#[cfg(test)]
+mod angle_tests {
+    use super::*;
+
+    /// A zigzag with one sharp corner (about 28°) and gentle ones (about 152°).
+    fn zigzag() -> Path {
+        let mut p = Path::new();
+        p.move_to(Vec2::new(0.0, 0.0)).line_to(Vec2::new(40.0, 10.0)).line_to(Vec2::new(80.0, 0.0)).line_to(Vec2::new(90.0, 40.0)).line_to(Vec2::new(100.0, 0.0)).line_to(Vec2::new(140.0, 10.0));
+        p
+    }
+
+    fn has_anchor(p: &Path, at: Vec2) -> bool {
+        p.editable_anchors().iter().any(|a| a.1.distance(at) < 1e-3)
+    }
+
+    #[test]
+    fn only_the_corners_asked_for_are_smoothed() {
+        let (sharp, gentle) = (Vec2::new(90.0, 40.0), Vec2::new(40.0, 10.0));
+        let below = smooth_where(&zigzag(), 1.0, SmoothAngles { below: Some(60.0), above: None });
+        assert!(!has_anchor(&below, sharp), "the sharp corner moved");
+        assert!(has_anchor(&below, gentle), "a gentle corner stayed");
+        let above = smooth_where(&zigzag(), 1.0, SmoothAngles { below: None, above: Some(120.0) });
+        assert!(has_anchor(&above, sharp), "the sharp corner stayed");
+        assert!(!has_anchor(&above, gentle), "a gentle corner moved");
+        // Angles nothing has: the path as it was. Both ranges together: plain Smooth.
+        assert_eq!(smooth_where(&zigzag(), 1.0, SmoothAngles { below: Some(5.0), above: None }), zigzag());
+        assert_eq!(smooth_where(&zigzag(), 0.7, SmoothAngles { below: Some(90.0), above: Some(90.0) }), smooth(&zigzag(), 0.7));
+        // The ends of an open line never move.
+        for p in [&below, &above] {
+            assert!(has_anchor(p, Vec2::new(0.0, 0.0)) && has_anchor(p, Vec2::new(140.0, 10.0)));
+        }
+    }
+
+    #[test]
+    fn a_closed_outline_keeps_its_unsmoothed_corners() {
+        // A square with one corner pulled far out into a spike.
+        let mut p = Path::new();
+        p.move_to(Vec2::new(0.0, 0.0)).line_to(Vec2::new(100.0, 0.0)).line_to(Vec2::new(100.0, 100.0)).line_to(Vec2::new(50.0, 300.0)).line_to(Vec2::new(0.0, 100.0)).close();
+        let out = smooth_where(&p, 1.0, SmoothAngles { below: Some(45.0), above: None });
+        assert!(!has_anchor(&out, Vec2::new(50.0, 300.0)), "the spike is smoothed");
+        for corner in [Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0)] {
+            assert!(has_anchor(&out, corner), "{corner:?} stays");
+        }
+        assert!(matches!(out.cmds.last(), Some(PathCmd::Close)));
+    }
 }
 
 #[cfg(test)]

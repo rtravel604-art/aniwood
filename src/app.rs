@@ -30,6 +30,10 @@ pub enum Tool {
     Eraser,
     Rect,
     Oval,
+    /// Rectangle Primitive (ADR 0142): a rectangle whose corner radii stay editable.
+    RectPrimitive,
+    /// Oval Primitive (ADR 0142): an oval whose angles and inner radius stay editable.
+    OvalPrimitive,
     Star,
     Line,
     PaintBucket,
@@ -72,7 +76,12 @@ impl GapSize {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 25] = [Tool::Select, Tool::Subselect, Tool::Lasso, Tool::Transform, Tool::Warp, Tool::GradientTransform, Tool::Width, Tool::Bone, Tool::Bind, Tool::Pen, Tool::Text, Tool::Pencil, Tool::Brush, Tool::PaintBrush, Tool::Eraser, Tool::Rect, Tool::Oval, Tool::Star, Tool::Line, Tool::PaintBucket, Tool::InkBottle, Tool::Eyedropper, Tool::Camera, Tool::Hand, Tool::Zoom];
+    /// The tools that draw into the box a drag makes (Shift: equal sides, Alt: from the centre).
+    pub fn draws_box(self) -> bool {
+        matches!(self, Tool::Rect | Tool::Oval | Tool::RectPrimitive | Tool::OvalPrimitive)
+    }
+
+    pub const ALL: [Tool; 27] = [Tool::Select, Tool::Subselect, Tool::Lasso, Tool::Transform, Tool::Warp, Tool::GradientTransform, Tool::Width, Tool::Bone, Tool::Bind, Tool::Pen, Tool::Text, Tool::Pencil, Tool::Brush, Tool::PaintBrush, Tool::Eraser, Tool::Rect, Tool::Oval, Tool::RectPrimitive, Tool::OvalPrimitive, Tool::Star, Tool::Line, Tool::PaintBucket, Tool::InkBottle, Tool::Eyedropper, Tool::Camera, Tool::Hand, Tool::Zoom];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -93,6 +102,8 @@ impl Tool {
             Tool::Eraser => tr_noop!("Eraser"),
             Tool::Rect => tr_noop!("Rectangle"),
             Tool::Oval => tr_noop!("Oval"),
+            Tool::RectPrimitive => tr_noop!("Rectangle Primitive"),
+            Tool::OvalPrimitive => tr_noop!("Oval Primitive"),
             Tool::Star => tr_noop!("PolyStar"),
             Tool::Line => tr_noop!("Line"),
             Tool::PaintBucket => tr_noop!("Paint Bucket"),
@@ -123,6 +134,7 @@ impl Tool {
             Tool::Eraser => Some("E"),
             Tool::Rect => Some("R"),
             Tool::Oval => Some("O"),
+            Tool::RectPrimitive | Tool::OvalPrimitive => None,
             Tool::Star => None,
             Tool::Line => Some("N"),
             Tool::PaintBucket => Some("K"),
@@ -138,7 +150,7 @@ impl Tool {
         match self {
             Tool::Select => tr_noop!("Click to select, drag to move, drag on empty space to marquee-select. Shift adds to the selection."),
             Tool::Subselect => tr_noop!("Click a shape to show its points; on a merged drawing, the points of everything connected to it. Drag points or handles to reshape (a shared point moves every shape that has it; a smooth point's handles stay in line, Alt moves one alone); Alt-drag an anchor to pull out curve handles; drag a line or fill to move everything connected. Shift adds to the point selection, drag on empty space to marquee points, arrow keys nudge them. Double-click an edge to add a point, Delete removes points, and right-click makes a point smooth or a corner. A motion path's points edit the same way (its ends stay), and so does the path of text on a path (the text follows)."),
-            Tool::Lasso => tr_noop!("Drag a freehand loop to select the parts of raw shapes inside it and objects wholly inside it. Shift adds to the selection, Esc cancels."),
+            Tool::Lasso => tr_noop!("Drag a freehand loop to select the parts of raw shapes inside it and objects wholly inside it. Shift adds to the selection, Esc cancels. The options change the mode: Polygon selects a straight-sided area from clicked corners, Magic Wand an area of colour in a broken-apart bitmap."),
             Tool::Pen => tr_noop!("Click to place corner points, drag to pull smooth handles (Alt moves one handle, Shift keeps 45° steps). Click the first point to close; Enter, Esc or a double-click finishes. Click the last point to make it a corner, drag from it for a new handle, Alt-drag it to draw its curve again; Backspace removes it. On a selected path: click a point to make it a corner and again to delete it, click the outline to add a point, click an open end to continue it. Ctrl-click a path to select it. Points snap to points and lines while Snap to Objects is on."),
             Tool::Text => tr_noop!("Click to type new text, or click text to edit it. Esc or a click elsewhere finishes. The options set the font, size and colour; double-click text with the Selection tool to edit it too."),
             Tool::Pencil => tr_noop!("Drag to draw freehand. The options bar sets Smooth, Straighten or Ink."),
@@ -152,6 +164,8 @@ impl Tool {
             Tool::GradientTransform => tr_noop!("Click a shape with a gradient or bitmap fill to show its handles. Drag the centre to move the fill, the square to change its width, the circle to change its size, the knob to rotate it (Shift: 15° steps) and, on a radial gradient, the triangle to move its focal point. A bitmap fill also has a square for its height and diamonds to skew it. Each drag is one undo step."),
             Tool::Rect => tr_noop!("Drag to draw a rectangle. Shift draws a square, Alt draws from the centre."),
             Tool::Oval => tr_noop!("Drag to draw an oval. Shift draws a circle, Alt draws from the centre."),
+            Tool::RectPrimitive => tr_noop!("Drag to draw a rectangle whose corner radii stay editable in Properties after it is drawn. Shift draws a square, Alt draws from the centre."),
+            Tool::OvalPrimitive => tr_noop!("Drag to draw an oval whose start angle, end angle and inner radius stay editable in Properties after it is drawn. Shift draws a circle, Alt draws from the centre."),
             Tool::Transform => tr_noop!("Drag a handle to scale (Shift keeps proportions, Alt scales from the centre), a line between handles to skew (Alt skews about the centre), just outside a corner to rotate (Shift snaps 15°, Alt rotates about the opposite corner), inside to move."),
             Tool::Star => tr_noop!("Drag from the centre to draw a star or a polygon (Shape in the options)."),
             Tool::Line => tr_noop!("Drag to draw a line. Shift snaps to 45°."),
@@ -284,6 +298,9 @@ pub enum Drag {
     /// Envelope (ADR 0080): dragging boundary handle `index` of the mesh `mesh` (as it was when
     /// the drag began at stage point `press`).
     Envelope { index: usize, mesh: anicraft_engine::geom::envelope::Mesh, press: anicraft_engine::geom::Vec2 },
+    /// Distort (ADR 0142): dragging handle `index` (0 to 3 a corner, 4 to 7 a side) of the frame
+    /// `frame` (as it was when the drag began at stage point `press`).
+    Distort { index: usize, frame: crate::shape_distort::Frame, press: anicraft_engine::geom::Vec2 },
     /// Free transform: `applied` is the transform already sent to the engine this gesture.
     Transform { kind: XfKind, start: egui::Pos2, bounds: [f32; 4], applied: anicraft_engine::geom::Affine },
     /// Dragging shape hint `index` on the side the frame shows (ADR 0023).
@@ -484,6 +501,13 @@ pub struct App {
     /// An envelope is open (ADR 0080): it closes when it no longer shows.
     pub envelope_open: bool,
     pub rect_radius: f32,
+    /// What the Rectangle Primitive and Oval Primitive tools draw next (ADR 0142).
+    pub primitives: crate::primitives::Options,
+    /// The Lasso's mode and the Magic Wand's settings (ADR 0142).
+    pub lasso_mode: crate::lasso::Mode,
+    pub wand: crate::lasso::Wand,
+    /// How many gradient and bitmap fills the Distort drag in hand left where they were.
+    pub distort_kept: usize,
     /// Pen path being drawn (view state until it is committed as one command).
     pub pen: Option<pathtools::PenPath>,
     /// Pencil samples of the stroke in progress (stage space).
@@ -519,6 +543,11 @@ pub struct App {
     pub brush_lib: crate::brush_panel::BrushLibraryView,
     /// A filter preset being named in Properties (ADR 0091).
     pub filter_naming: crate::panels::FilterNaming,
+    /// Whose effects Properties › Layer effects edits (ADR 0141): the whole layer's, or the
+    /// keyframe's at the playhead. View state.
+    pub effects_scope: crate::panels::EffectOf,
+    /// The Frame Picker panel's view state (P-026).
+    pub frame_picker: crate::frame_picker::FramePicker,
     pub brush_samples: Vec<(anicraft_engine::geom::Vec2, Option<f32>)>,
     /// Brush strokes drawn but not yet painted: their outlines are being traced on another
     /// thread (ADR 0129). Oldest first.
@@ -784,7 +813,7 @@ pub const VIEW_SHORTCUTS: &[(&str, &str)] = &[
 ];
 
 /// View actions without a default key: they can be given one in the shortcut editor.
-pub const VIEW_UNBOUND: &[&str] = &["view.panel.align", "view.panel.layer_depth", "view.panel.motion_editor"];
+pub const VIEW_UNBOUND: &[&str] = &["view.panel.align", "view.panel.layer_depth", "view.panel.motion_editor", "view.panel.frame_picker"];
 
 impl App {
     /// Show the last update's result once the native window begins drawing.
@@ -900,6 +929,10 @@ impl App {
             polystar: PolyStarOptions::default(),
             envelope_open: false,
             rect_radius: 0.0,
+            primitives: Default::default(),
+            lasso_mode: Default::default(),
+            wand: Default::default(),
+            distort_kept: 0,
             pen: None,
             pencil: Vec::new(),
             lasso: Vec::new(),
@@ -917,6 +950,8 @@ impl App {
             brush_clock: 0.0,
             brush_lib: crate::brush_panel::BrushLibraryView::default(),
             filter_naming: Default::default(),
+            effects_scope: crate::panels::EffectOf::Layer,
+            frame_picker: Default::default(),
             brush_samples: Vec::new(),
             ink: Vec::new(),
             pen_pressure: None,
@@ -2065,6 +2100,45 @@ impl App {
                 // Layer Properties (ADR 0061) on the active layer.
                 crate::layer_props::open(self, None);
             }
+            Some("layerpropsmany") => {
+                // Layer Properties for several layers (P-027): the top three selected, one of
+                // them faded, so its row says "mixed".
+                let ids: Vec<u64> = self.s.timeline().layers.iter().filter(|l| l.kind == anicraft_engine::doc::LayerKind::Normal).take(3).map(|l| l.id.0).collect();
+                if let Some(first) = ids.first() {
+                    self.run("layer.set_opacity", json!({"layer": first, "opacity": 60}));
+                    self.run("layer.select", json!({"layer": first}));
+                }
+                for id in ids.iter().skip(1) {
+                    self.run("layer.select", json!({"layer": id, "add": "toggle"}));
+                }
+                crate::layer_props::open(self, None);
+            }
+            Some("layereffects") => {
+                // Effects on a layer and on a keyframe (ADR 0141): the active layer tinted,
+                // multiplied and glowing, its keyframe at the playhead blurred; Properties
+                // shows the layer's rows.
+                self.run("layer.set_effects", json!({"style": "tint", "tint": "#3366ff", "tint_amount": 35, "blend": "multiply", "filters": [{"type": "glow", "blur_x": 12, "blur_y": 12, "strength": 1.2, "quality": 2, "color": "#ffcc33", "inner": false, "knockout": false}]}));
+                self.run("timeline.set_frame_effects", json!({"filters": [{"type": "blur", "blur_x": 3, "blur_y": 3, "quality": 2}]}));
+                self.run("edit.deselect", json!({}));
+                // Floating inside the editor, tall enough to show the section (this run only).
+                self.dock_view.inside = true;
+                self.dock.move_to(crate::dock::Panel::Properties, crate::dock::Target::Float(Some([900.0, 130.0])));
+                if let Some(f) = self.dock.floating.iter_mut().find(|f| f.tabs.contains(&crate::dock::Panel::Properties)) {
+                    f.size = [360.0, 900.0];
+                }
+                self.run("layer.select", json!({"index": 1}));
+                self.run("layer.set_effects", json!({"style": "brightness", "brightness": 30, "filters": [{"type": "drop_shadow", "blur_x": 8, "blur_y": 8, "strength": 0.8, "quality": 2, "angle": 45, "distance": 10, "color": "#000000", "inner": false, "knockout": false, "hide_object": false}]}));
+                self.dock_changed();
+            }
+            Some("framepicker") => {
+                // The Frame Picker (P-026): a graphic of four mouth shapes, labelled, placed
+                // on the stage and selected, its third frame chosen.
+                crate::frame_picker::sample(self);
+                // Floating inside the editor, so the screenshot shows it (this run only).
+                self.dock_view.inside = true;
+                self.dock.move_to(crate::dock::Panel::FramePicker, crate::dock::Target::Float(Some([760.0, 200.0])));
+                self.dock_changed();
+            }
             Some("videoimport") => {
                 // File › Import › Import Video (ADR 0116) with a film described: the two ways
                 // to take it, the options and what it will cost (no ffmpeg needed to show it).
@@ -2738,6 +2812,87 @@ impl App {
                     self.drag = Drag::Brush;
                 }
             }
+            Some(which @ ("distort" | "primitives" | "primitivetool" | "magicwand" | "polygonlasso" | "advancedsmooth")) => {
+                // What is left of P-020 and P-018 (ADR 0142) on a new layer: a distortion with
+                // its frame; primitives with their options in Properties; the Magic Wand's
+                // selection in a broken-apart bitmap; a polygon being placed; Advanced Smooth.
+                self.run("layer.new", json!({"name": "Shapes"}));
+                self.run("draw.object_drawing", json!({"on": which != "polygonlasso"}));
+                match which {
+                    "distort" => {
+                        self.run("draw.rect", json!({"x": 380, "y": 180, "w": 420, "h": 260, "fill": "#e8553b", "stroke": "#1b2a4a", "stroke_width": 3}));
+                        self.run("paint.set_fill", json!({"type": "linear", "stops": [{"offset": 0, "color": "#f2c14e"}, {"offset": 1, "color": "#e8553b"}]}));
+                        let rect = self.s.selection.id_list();
+                        self.run("draw.star", json!({"cx": 590, "cy": 310, "outer": 95, "shape": "star", "sides": 5, "point_size": 0.5, "fill": "#3d8bfd", "stroke": "#1b2a4a", "stroke_width": 3}));
+                        let mut ids = self.s.selection.id_list();
+                        ids.extend(rect);
+                        self.run("element.select", json!({"ids": ids}));
+                        crate::shape_distort::open(self);
+                        if let Some((_, _, frame)) = self.s.distortion() {
+                            let f = crate::shape_distort::moved(&frame, 0, anicraft_engine::geom::Vec2::new(110.0, 30.0), true);
+                            let f = crate::shape_distort::moved(&f, 2, anicraft_engine::geom::Vec2::new(60.0, 70.0), false);
+                            let corners: Vec<[f32; 2]> = f.iter().map(|p| [p.x, p.y]).collect();
+                            self.run("modify.distort_move", json!({"corners": corners}));
+                        }
+                    }
+                    "primitives" | "primitivetool" => {
+                        self.run("draw.rect_primitive", json!({"x": 300, "y": 170, "w": 320, "h": 200, "radii": [60, 0, -50, 20], "fill": "#f2c14e", "stroke": "#1b2a4a", "stroke_width": 3}));
+                        self.run("draw.oval_primitive", json!({"x": 700, "y": 170, "w": 240, "h": 240, "start": 30, "end": 300, "inner": 45, "fill": "#3d8bfd", "stroke": "#1b2a4a", "stroke_width": 3}));
+                        self.run("draw.oval_primitive", json!({"x": 420, "y": 430, "w": 300, "h": 160, "start": 200, "end": 340, "close": false, "stroke": "#d6336c", "stroke_width": 6}));
+                        if which == "primitivetool" {
+                            self.run("edit.deselect", json!({}));
+                            self.tool = Tool::RectPrimitive;
+                            self.primitives.linked = false;
+                            self.primitives.radii = [24.0, 24.0, 0.0, 0.0];
+                        } else {
+                            let oval = self.s.visible_elements().get(1).map(|e| e.id.0);
+                            self.run("element.select", json!({"ids": [oval]}));
+                            self.tool = Tool::Select;
+                        }
+                    }
+                    "magicwand" => {
+                        // A small picture: sky, a sun and a hill, each one flat colour.
+                        let (w, h) = (160u32, 110u32);
+                        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                        for y in 0..h {
+                            for x in 0..w {
+                                let (fx, fy) = (x as f32, y as f32);
+                                let sun = (fx - 115.0).hypot(fy - 32.0) < 20.0;
+                                let hill = fy > 75.0 - 22.0 * ((fx - 50.0) / 55.0).cos().max(-1.0);
+                                rgba.extend(if hill { [61u8, 153, 112, 255] } else if sun { [242, 193, 78, 255] } else { [124, 185, 232, 255] });
+                            }
+                        }
+                        let id = anicraft_engine::doc::BitmapId(self.s.doc.alloc_id());
+                        // i18n-exempt: document content
+                        if let Some(b) = anicraft_engine::doc::Bitmap::from_rgba(id, "Picture", w, h, rgba) {
+                            self.s.doc.bitmaps.push(std::sync::Arc::new(b));
+                            self.run("library.place", json!({"bitmap": id.0}));
+                            self.run("element.set_transform", json!({"x": 320, "y": 150, "sx": 4, "sy": 4}));
+                            self.run("modify.break_apart", json!({}));
+                            self.run("edit.deselect", json!({}));
+                            self.tool = Tool::Lasso;
+                            self.lasso_mode = crate::lasso::Mode::Wand;
+                            let xf = crate::pathtools::Xf { origin: egui::Pos2::ZERO, zoom: 1.0 };
+                            // In the sky.
+                            crate::lasso::click(self, anicraft_engine::geom::Vec2::new(360.0, 180.0), xf, false, false);
+                        }
+                    }
+                    "polygonlasso" => {
+                        self.run("draw.rect", json!({"x": 340, "y": 180, "w": 420, "h": 260, "fill": "#7cc576", "stroke": "#1b2a4a", "stroke_width": 3}));
+                        self.run("edit.deselect", json!({}));
+                        self.tool = Tool::Lasso;
+                        self.lasso_mode = crate::lasso::Mode::Polygon;
+                        let xf = crate::pathtools::Xf { origin: egui::Pos2::ZERO, zoom: 1.0 };
+                        for (x, y) in [(300.0, 140.0), (560.0, 150.0), (640.0, 300.0), (520.0, 480.0)] {
+                            crate::lasso::click(self, anicraft_engine::geom::Vec2::new(x, y), xf, false, false);
+                        }
+                    }
+                    _ => {
+                        self.run("draw.path", json!({"d": "M 300 420 L 380 300 L 430 400 L 470 180 L 510 400 L 580 320 L 640 410 L 760 250 L 860 420", "fill": null, "stroke": "#1b2a4a", "stroke_width": 4}));
+                        crate::shape_dialogs::open(self, crate::shape_dialogs::Kind::Smooth);
+                    }
+                }
+            }
             Some(which @ ("polystar" | "paintinside" | "drawingedit" | "shapeenvelope")) => {
                 // Drawing parity (ADR 0080) on a new layer: polygons and stars of several sides
                 // and point sizes; brush strokes clipped by Paint Inside and Paint Selection; a
@@ -3016,6 +3171,16 @@ impl App {
                     self.run("timeline.goto", json!({"frame": 10}));
                     crate::envelope::open(self);
                     crate::envelope::select(self, 1);
+                }
+            }
+            Some("soundtrim") => {
+                // The beat as a stream with in and out points, cut in two at the playhead, its
+                // envelope editor open on the first half (ADR 0140).
+                if self.import_demo_beat() {
+                    self.run("sound.set", json!({"frame": 0, "sync": "stream", "in_sec": 0.25, "out_sec": 1.5, "effect": "fade_out"}));
+                    self.run("sound.split", json!({"frame": 14}));
+                    self.run("timeline.goto", json!({"frame": 6}));
+                    crate::envelope::open(self);
                 }
             }
             Some(which @ ("hints" | "hintsend")) => {
@@ -3857,6 +4022,36 @@ impl App {
                     _ => trn!("Pasted {n} frame — {undo} to undo", "Pasted {n} frames — {undo} to undo", n, undo = self.undo_key()),
                 });
             }
+            "timeline.reverse_frames" => {
+                let (from, to) = (v["from"].as_u64().unwrap_or(0) + 1, v["to"].as_u64().unwrap_or(0) + 1);
+                self.status_ok(tr!("Reversed frames {from} to {to} — {undo} to undo", from = from, to = to, undo = self.undo_key()));
+            }
+            "timeline.convert_to_frame_by_frame" => {
+                let n = v["keyframes"].as_u64().unwrap_or(0);
+                self.status_ok(trn!("Converted the tween to {n} keyframe — {undo} to undo", "Converted the tween to {n} keyframes — {undo} to undo", n, undo = self.undo_key()));
+            }
+            "modify.distribute_to_keyframes" => {
+                let n = v["keyframes"].as_array().map_or(0, Vec::len) as u64;
+                self.status_ok(trn!("Distributed to {n} keyframe — {undo} to undo", "Distributed to {n} keyframes — {undo} to undo", n, undo = self.undo_key()));
+            }
+            "modify.layers_to_symbol" => {
+                let name = v["name"].as_str().unwrap_or_default();
+                self.status_ok(tr!("The layers are now the symbol “{name}” — {undo} to undo", name = name, undo = self.undo_key()));
+            }
+            "modify.break_apart_to_layers" => {
+                let n = v["layers"].as_array().map_or(0, Vec::len) as u64;
+                // What layers can't carry is said (the instance's filters, its blend mode, …).
+                let left: Vec<String> = v["left_out"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|x| crate::i18n::t_dyn(x).to_string()).collect()).unwrap_or_default();
+                if left.is_empty() {
+                    self.status_ok(trn!("The symbol is now {n} layer in a folder — {undo} to undo", "The symbol is now {n} layers in a folder — {undo} to undo", n, undo = self.undo_key()));
+                } else {
+                    self.status_err(tr!("The symbol is now layers, without: {what} — {undo} to undo", what = left.join("; "), undo = self.undo_key()));
+                }
+            }
+            "sound.split" => {
+                let frame = v["second"]["keyframe"].as_u64().unwrap_or(0) + 1;
+                self.status_ok(tr!("Split the sound at frame {frame} — {undo} to undo", frame = frame, undo = self.undo_key()));
+            }
             "plugin.run" | "plugin.install" | "plugin.remove" | "plugin.reload" => crate::plugins_ui::status(self, id, v),
             id if id.starts_with("macro.") => crate::macros_ui::done(self, id, v),
             id if id.starts_with("text.") => self.text_note(v),
@@ -3997,6 +4192,20 @@ impl App {
         if id == "modify.envelope" {
             // The envelope's handles, with the Free Transform tool (ADR 0080).
             crate::shape_envelope::open(self);
+            return;
+        }
+        if id == "modify.distort" {
+            // The frame's handles, with the Free Transform tool (ADR 0142).
+            crate::shape_distort::open(self);
+            return;
+        }
+        // Advanced Smooth and Advanced Straighten ask for their settings (ADR 0142).
+        if id == "modify.advanced_smooth" {
+            crate::shape_dialogs::open(self, crate::shape_dialogs::Kind::Smooth);
+            return;
+        }
+        if id == "modify.advanced_straighten" {
+            crate::shape_dialogs::open(self, crate::shape_dialogs::Kind::Straighten);
             return;
         }
         if id == "modify.convert_to_symbol" {
@@ -4157,6 +4366,10 @@ impl App {
         // Shift+F5 and Shift+F6 with no frame selection act on every layer at the playhead, as
         // F5 does (#438).
         if let Some(p) = timeline::remove_key_params(self, id) {
+            self.request(id, p);
+            return;
+        }
+        if let Some(p) = timeline::frame_ops_params(self, id) {
             self.request(id, p);
             return;
         }
@@ -5045,6 +5258,7 @@ impl App {
                 self.drag = Drag::None;
             }
         }
+        crate::lasso::upkeep(self);
         pathtools::upkeep(self);
         crate::motion_path::upkeep(self);
         crate::widthtool::upkeep(self);

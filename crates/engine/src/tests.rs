@@ -924,6 +924,12 @@ fn panic_hunt(only: &str) {
         json!({"points": [[-1e30, 0], [1e30, 1e30], [0, -1e30]], "add": false}),
         json!({"points": [[0, 0], [100, 100], [100, 0], [0, 100]], "add": false}),
         json!({"points": (0..10_005).map(|i| json!([i, i % 3])).collect::<Vec<_>>()}),
+        // Distort, the primitives and the Magic Wand (ADR 0142): frames folded, far away and
+        // short of corners, radii and angles out of range, wands at the limits.
+        json!({"corners": [[1e6, -1e6], [0, 0], [0, 0], [-1e6, 1e6]], "index": 9, "x": 30, "y": 30, "tolerance": 0.001, "below": 0, "above": 180}),
+        json!({"corners": [[0, 0], [f64::NAN, 1]], "index": 2, "x": -1e6, "y": 1e6, "radii": [1e30, -1e30, 0, "x"], "radius": -1e6, "w": 1e6, "h": 0.5}),
+        json!({"x": 30, "y": 30, "w": 40, "h": 40, "radii": [-500, 500, 3, 0], "start": 359.99, "end": 0.01, "inner": 99, "close": false, "threshold": 200, "smoothing": "pixels", "add": true}),
+        json!({"x": 45, "y": 45, "w": -1e6, "h": 1e6, "start": 360, "end": 360, "inner": 100, "close": "no", "threshold": u64::MAX, "smoothing": 3, "id": 3}),
         // Subselection on raw shapes (ADR 0042): handles that aren't there or move too far,
         // anchors to move along that are hostile, connected sets of anything.
         json!({"id": 3, "cmd": 1, "slot": 2, "dx": 1e30, "dy": 0, "x": 30, "y": 30, "to_x": 31, "to_y": 30, "with": [[30, 30], [1e30, 0]]}),

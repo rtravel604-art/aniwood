@@ -729,7 +729,7 @@ fn interpolate(a: &Element, b: &Element, pr: Progress, morph: bool, hints: &[(an
                 // Not tweening the pins: the shape keeps its warp only while it shows it.
                 None => sa.warp.clone().filter(|w| w.shows(&path)),
             };
-            ElementKind::Shape(Shape { path, fill, stroke, fill_rule: sa.fill_rule, merge: sa.merge, warp })
+            ElementKind::Shape(Shape { path, fill, stroke, fill_rule: sa.fill_rule, merge: sa.merge, warp, primitive: None })
         }
         // An instance tweens its filters: pairwise when both keyframes have the same kinds in
         // the same order, else as Animate pairs them, a filter without a partner fading in or
@@ -1051,15 +1051,20 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
         let lc = LayerCtx { layer, frame, kf_start, clip, masks, guide, outline: layer_outline, xf: layer_xf, merged: &merged };
         // A layer below full opacity (its own, or a folder's it is in; ADR 0111) fades as one:
         // its artwork composites in a group, and the group blends at the layer's opacity, so
-        // its overlapping parts don't show through each other. Mask artwork ignores opacity,
-        // and guide artwork is never in the movie; an empty frame needs no group.
-        let fade = if masks.is_none() && !guide && !elements.is_empty() { tl.layer_opacity(index) } else { 1.0 };
-        let faded;
-        let cx = if fade < 1.0 - 1e-4 {
+        // its overlapping parts don't show through each other. The layer's effects and the
+        // keyframe's (ADR 0141) are that same group's blend mode and filters, and a colour
+        // effect on every item in it. Mask artwork ignores all of it, and guide artwork is
+        // never in the movie; an empty frame needs no group.
+        let look = if masks.is_none() && !guide && !elements.is_empty() { tl.layer_look(index, frame) } else { crate::LayerLook::PLAIN };
+        let looked;
+        let cx = if look.grouped() {
             let gid = out.groups.len() as u32;
-            out.groups.push(Group { parent: cx.group, alpha: fade, blend: crate::BlendMode::Normal, filters: Arc::from(Vec::new()), clip });
-            faded = Ctx { group: Some(gid), ..*cx };
-            &faded
+            out.groups.push(Group { parent: cx.group, alpha: look.alpha, blend: look.blend, filters: Arc::from(look.filters), clip });
+            looked = Ctx { group: Some(gid), color: cx.color.concat(&look.color), ..*cx };
+            &looked
+        } else if !look.color.is_identity() {
+            looked = Ctx { color: cx.color.concat(&look.color), ..*cx };
+            &looked
         } else {
             cx
         };

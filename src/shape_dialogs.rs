@@ -1,6 +1,7 @@
-//! Modify › Shape dialogs: Expand Fill…, Soften Fill Edges… (ADR 0109) and Optimize Curves….
-//! OK runs one `modify.expand_fill`, `modify.soften_fill_edges` or `modify.optimize`, one undo
-//! step. What was entered last is offered again (view state), so a run of shapes gets the same
+//! Modify › Shape dialogs: Expand Fill…, Soften Fill Edges… (ADR 0109), Optimize Curves…,
+//! Advanced Smooth… and Advanced Straighten… (ADR 0142).
+//! OK runs one `modify.expand_fill`, `modify.soften_fill_edges`, `modify.optimize`,
+//! `modify.smooth` or `modify.straighten`, one undo step. What was entered last is offered again (view state), so a run of shapes gets the same
 //! settings.
 
 use crate::a11y::{Named, SliderLook, slider_parts};
@@ -17,6 +18,10 @@ pub enum Kind {
     Expand,
     Soften,
     Optimize,
+    /// Advanced Smooth: which corners, by their angle, and how strongly.
+    Smooth,
+    /// Advanced Straighten: how strongly.
+    Straighten,
 }
 
 impl Kind {
@@ -25,8 +30,44 @@ impl Kind {
             Kind::Expand => "modify.expand_fill",
             Kind::Soften => "modify.soften_fill_edges",
             Kind::Optimize => "modify.optimize",
+            Kind::Smooth => "modify.smooth",
+            Kind::Straighten => "modify.straighten",
         }
     }
+}
+
+/// What Advanced Smooth and Advanced Straighten hold, and what the next one starts from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdvancedValues {
+    /// Smooth angle below: corners at most this sharp (degrees) are smoothed.
+    pub below_on: bool,
+    pub below: f32,
+    /// Smooth angle above: corners at least this open (degrees) are smoothed.
+    pub above_on: bool,
+    pub above: f32,
+    /// Smoothing or straightening strength, 1..=100.
+    pub strength: f32,
+}
+
+impl Default for AdvancedValues {
+    /// The reference app's: both ranges on at 90°, strength 50.
+    fn default() -> Self {
+        AdvancedValues { below_on: true, below: 90.0, above_on: true, above: 90.0, strength: DEFAULT_STRENGTH }
+    }
+}
+
+/// The command params Advanced Smooth or Advanced Straighten runs.
+pub fn advanced_params(kind: Kind, v: &AdvancedValues) -> serde_json::Value {
+    let mut p = json!({"strength": v.strength.clamp(1.0, 100.0)});
+    if kind == Kind::Smooth {
+        if v.below_on {
+            p["below"] = json!(v.below.clamp(0.0, 180.0));
+        }
+        if v.above_on {
+            p["above"] = json!(v.above.clamp(0.0, 180.0));
+        }
+    }
+    p
 }
 
 /// What Expand Fill and Soften Fill Edges hold, and what the next one starts from.
@@ -64,6 +105,7 @@ pub struct ShapeDialog {
     pub kind: Kind,
     pub values: Values,
     pub optimize: OptimizeValues,
+    pub advanced: AdvancedValues,
     /// The first field takes the keyboard on the first frame.
     focus: bool,
 }
@@ -74,12 +116,14 @@ pub struct Last {
     pub expand: Values,
     pub soften: Values,
     pub optimize: OptimizeValues,
+    pub smooth: AdvancedValues,
+    pub straighten: AdvancedValues,
 }
 
 /// Opens the dialog for the selection. With nothing selected the engine says so instead.
 pub fn open(app: &mut App, kind: Kind) {
     if app.s.selection.is_empty() {
-        let probe = if kind == Kind::Optimize { json!({}) } else { json!({"distance": 1}) };
+        let probe = if matches!(kind, Kind::Expand | Kind::Soften) { json!({"distance": 1}) } else { json!({}) };
         app.request(kind.command(), probe);
         return;
     }
@@ -87,9 +131,10 @@ pub fn open(app: &mut App, kind: Kind) {
     let values = match kind {
         Kind::Expand => app.shape_last.expand,
         Kind::Soften => app.shape_last.soften,
-        Kind::Optimize => Values::default(),
+        Kind::Optimize | Kind::Smooth | Kind::Straighten => Values::default(),
     };
-    app.shape_dialog = Some(ShapeDialog { kind, values, optimize: app.shape_last.optimize, focus: true });
+    let advanced = if kind == Kind::Straighten { app.shape_last.straighten } else { app.shape_last.smooth };
+    app.shape_dialog = Some(ShapeDialog { kind, values, optimize: app.shape_last.optimize, advanced, focus: true });
 }
 
 /// The command params Expand Fill or Soften Fill Edges runs.
@@ -113,10 +158,54 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         Kind::Expand => (tr!("Expand Fill"), "expand_fill"),
         Kind::Soften => (tr!("Soften Fill Edges"), "soften_fill_edges"),
         Kind::Optimize => (tr!("Optimize Curves"), "optimize_curves"),
+        Kind::Smooth => (tr!("Advanced Smooth"), "advanced_smooth"),
+        Kind::Straighten => (tr!("Advanced Straighten"), "advanced_straighten"),
     };
+    // Advanced Smooth with neither range of angles on has nothing to smooth.
+    let can_run = d.kind != Kind::Smooth || d.advanced.below_on || d.advanced.above_on;
     crate::windows::new(ctx, title).id(egui::Id::unique(id)).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0]).show(ctx, |ui| {
         ui.set_min_width(340.0);
-        if d.kind == Kind::Optimize {
+        if matches!(d.kind, Kind::Smooth | Kind::Straighten) {
+            let a = &mut d.advanced;
+            if d.kind == Kind::Smooth {
+                for (on, angle, label, name, tip) in [
+                    (&mut a.below_on, &mut a.below, tr!("Smooth angle below"), tr!("Smooth angle below, degrees"), tr!("Smooths the corners at least this sharp: a corner's angle is the one between the two lines meeting there, 180° where the outline runs straight through.")),
+                    (&mut a.above_on, &mut a.above, tr!("Smooth angle above"), tr!("Smooth angle above, degrees"), tr!("Smooths the corners at least this open, such as the small bumps along a hand-drawn line.")),
+                ] {
+                    form_row(ui, FORM_LABEL_DIALOG, "", |ui| {
+                        let box_r = ui.checkbox(on, label).on_hover_text(tip);
+                        if d.focus {
+                            box_r.request_focus();
+                            d.focus = false;
+                        }
+                        let r = ui.add_enabled_ui(*on, |ui| with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(angle).range(0.0..=180.0).speed(0.5).max_decimals(0).suffix("°"))).named(name)).inner;
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            submit = true;
+                        }
+                    });
+                }
+            }
+            let label = if d.kind == Kind::Smooth { tr!("Smoothing strength") } else { tr!("Straighten strength") };
+            form_row(ui, FORM_LABEL_DIALOG, label, |ui| {
+                let (bar, num) = with_type(ui, Type::Data, |ui| slider_parts(ui, &mut a.strength, 1.0..=100.0, label, SliderLook { suffix: " %", max_decimals: Some(0), step: Some(1.0), logarithmic: false }));
+                let r = bar.union(num.clone());
+                if d.focus {
+                    r.request_focus();
+                    d.focus = false;
+                }
+                if num.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit = true;
+                }
+            });
+            ui.label(text(
+                Type::Caption,
+                match (d.kind, can_run) {
+                    (Kind::Smooth, false) => tr!("Turn on at least one range of angles to smooth."),
+                    (Kind::Smooth, true) => tr!("Smooths only the corners in the ranges of angles that are on; the others keep their place and their handles."),
+                    _ => tr!("Makes nearly straight segments into lines and flattens gentle curves; a higher strength straightens more."),
+                },
+            ));
+        } else if d.kind == Kind::Optimize {
             form_row(ui, FORM_LABEL_DIALOG, tr!("Strength"), |ui| {
                 let (bar, num) = with_type(ui, Type::Data, |ui| {
                     slider_parts(ui, &mut d.optimize.strength, 0.0..=100.0, tr!("Strength"), SliderLook { suffix: " %", max_decimals: Some(0), step: Some(1.0), logarithmic: false })
@@ -142,7 +231,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 let tip = match d.kind {
                     Kind::Expand => tr!("How far the fill's edge moves, in stage pixels"),
                     Kind::Soften => tr!("How wide the soft edge is, in stage pixels"),
-                    Kind::Optimize => "",
+                    Kind::Optimize | Kind::Smooth | Kind::Straighten => "",
                 };
                 let r = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut d.values.distance).range(0.05..=MAX_DISTANCE).suffix(" px").speed(0.25).max_decimals(2))).named(tr!("Distance")).on_hover_text(tip);
                 if d.focus {
@@ -168,7 +257,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     let (out, inward) = match d.kind {
                         Kind::Expand => (tr!("The fill grows by the distance; its corners round"), tr!("The fill shrinks by the distance; its corners stay sharp")),
                         Kind::Soften => (tr!("The soft edge is added round the fill"), tr!("The soft edge is taken from the fill, which keeps its size")),
-                        Kind::Optimize => ("", ""),
+                        Kind::Optimize | Kind::Smooth | Kind::Straighten => ("", ""),
                     };
                     ui.radio_value(&mut d.values.inset, false, tr!("Expand")).on_hover_text(out);
                     ui.radio_value(&mut d.values.inset, true, tr!("Inset")).on_hover_text(inward);
@@ -180,7 +269,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.button(tr!("OK")).clicked() {
+            if ui.add_enabled(can_run, egui::Button::new(tr!("OK"))).clicked() {
                 submit = true;
             }
             if ui.button(tr!("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -188,7 +277,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             }
         });
     });
-    if submit {
+    if submit && can_run {
         accept(app);
     } else if cancel {
         app.shape_dialog = None;
@@ -210,6 +299,14 @@ fn accept(app: &mut App) {
         Kind::Optimize => {
             app.shape_last.optimize = d.optimize;
             app.request(d.kind.command(), optimize_params(&d.optimize));
+        }
+        Kind::Smooth => {
+            app.shape_last.smooth = d.advanced;
+            app.request(d.kind.command(), advanced_params(d.kind, &d.advanced));
+        }
+        Kind::Straighten => {
+            app.shape_last.straighten = d.advanced;
+            app.request(d.kind.command(), advanced_params(d.kind, &d.advanced));
         }
     }
 }
@@ -371,5 +468,26 @@ mod tests {
         out.textures_delta.clear();
         assert!(app.shape_dialog.is_none(), "pressing Enter in the numeric Strength field submits the dialog");
         assert_eq!(app.shape_last.optimize.strength, 75.0);
+    }
+
+    /// Advanced Smooth runs Smooth on the ranges of angles that are on, remembers them, and
+    /// has nothing to run with both off; Advanced Straighten sends its strength alone.
+    #[test]
+    fn advanced_smooth_sends_only_the_ranges_that_are_on() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(&ctx, Session::new(Document::default()), Some(std::path::PathBuf::from("unused.png")));
+        app.run("draw.path", json!({"d": "M0 0 L40 10 L80 0 L90 40 L100 0 L140 10", "fill": null, "stroke": "#000000", "object": true}));
+        let anchors = |app: &App| app.s.visible_elements().first().map(|e| match &e.kind { ElementKind::Shape(sh) => sh.path.editable_anchors().into_iter().map(|(_, p)| e.transform.apply(p)).collect::<Vec<_>>(), _ => Vec::new() }).unwrap_or_default();
+        let has = |app: &App, x: f32, y: f32| anchors(app).iter().any(|p| (p.x - x).abs() < 0.01 && (p.y - y).abs() < 0.01);
+        open(&mut app, Kind::Smooth);
+        let d = app.shape_dialog.as_mut().expect("the dialog opens on a selection");
+        assert_eq!(d.advanced, AdvancedValues::default());
+        d.advanced = AdvancedValues { below_on: true, below: 60.0, above_on: false, above: 90.0, strength: 100.0 };
+        assert_eq!(advanced_params(Kind::Smooth, &d.advanced), json!({"strength": 100.0, "below": 60.0}));
+        accept(&mut app);
+        assert!(!has(&app, 90.0, 40.0) && has(&app, 40.0, 10.0), "only the sharp corner moved: {:?}", anchors(&app));
+        assert_eq!(app.s.undo_label(), Some("Smooth"));
+        assert!(!app.shape_last.smooth.above_on && app.shape_last.straighten == AdvancedValues::default());
+        assert_eq!(advanced_params(Kind::Straighten, &AdvancedValues { strength: 30.0, ..Default::default() }), json!({"strength": 30.0}));
     }
 }

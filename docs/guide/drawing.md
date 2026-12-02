@@ -18,7 +18,7 @@ your hand.
 |---|---|---|
 | Selection | **V** | Select, move and bend artwork |
 | Subselection | **A** | Edit points and curve handles |
-| Lasso | **L** | Select an irregular area with a freehand loop |
+| Lasso | **L** | Select an irregular area: a freehand loop, a polygon, or an area of colour in a bitmap |
 | Free Transform | **Q** | Scale, skew, rotate and move |
 | Asset Warp | **Shift+Q** | Bend a shape or a bitmap with pins |
 | Gradient Transform | **F** | Move, turn and stretch a gradient or bitmap fill |
@@ -133,6 +133,29 @@ stage to clear the selection. As with the marquee, clicking away without editing
 shapes back whole. To move or transform what you selected, switch to the **Selection** (**V**) or
 **Free Transform** (**Q**) tool.
 
+The Lasso's options in Properties have three **modes**:
+
+* **Lasso**: the freehand loop above.
+* **Polygon**: click to place each corner of a straight-sided area. Double-click, press
+  **Enter**, or click the first corner again to close it and select what is inside.
+  **Backspace** takes the last corner back and **Esc** cancels.
+* **Magic Wand**: click an area of colour in a bitmap that has been broken apart
+  (**Modify › Break Apart**). The pixels joined to the one you clicked, side to side, whose
+  colour is near enough to it are selected, and the bitmap is cut along that area's edge.
+  **Threshold** (0 to 200, 10 to begin with) is how far each of a pixel's red, green, blue and
+  alpha may be from the clicked pixel's. **Smoothing** is how closely the selection's edge
+  follows the pixels: **Pixels** follows every one, and **Rough**, **Normal** and **Smooth**
+  even out stair steps by up to half a pixel, one pixel and two. In a tiled bitmap fill the
+  area stays within the copy you clicked.
+
+  The wand reads bitmaps of up to 4096 × 4096 pixels. An area whose edge is very ragged is
+  evened out further so that it can be selected, and the status bar says by how much; one too
+  ragged even then is refused, with nothing changed. A click on a bitmap that has not been
+  broken apart, or on a plain shape, says what the wand needs instead.
+
+If a shape the loop crosses is too complex to cut along it, all of that shape is selected and
+the status bar says so.
+
 ## Drawing shapes and lines
 
 * **Rectangle** (**R**): drag to draw. **Shift** draws a square, **Alt** draws from the
@@ -147,6 +170,30 @@ shapes back whole. To move or transform what you selected, switch to the **Selec
 * **Pencil** (**Shift+Y**): drag to draw freehand. Choose a mode in the options:
   **Smooth** evens out your line into flowing curves, **Straighten** turns it into straight
   segments and clean corners, and **Ink** keeps it close to what you drew.
+
+### Rectangle and Oval primitives
+
+The **Rectangle Primitive** and **Oval Primitive** tools draw shapes that remember what they
+were drawn with, so you can change it afterwards. Drag as with Rectangle and Oval (**Shift**
+for a square or circle, **Alt** from the centre). Neither has a shortcut by default; give them
+one in **Edit › Keyboard Shortcuts**.
+
+* A rectangle primitive has a **Corner radius**. Turn off **One radius for all corners** to
+  give each corner its own. A negative radius turns the corner inwards. Each radius is held to
+  half the rectangle's shorter side.
+* An oval primitive has a **Start angle** and an **End angle** (clockwise from three o'clock;
+  equal angles draw the whole oval), an **Inner radius** (a hole, 0 to 99 % of the oval's
+  radius), and **Close path**. With Close path off, a part of the oval is an open arc: a line
+  with no fill, as in Animate.
+
+Set the options in Properties before drawing, or select a primitive afterwards and change them
+under **Rectangle options** or **Oval options**: the shape is drawn again from them, one undo
+step per change. **Reset** goes back to square corners, or a whole closed oval.
+
+A primitive is always a drawing object, whatever Object Drawing is set to. You can move, scale,
+rotate, recolour and tween it and it stays a primitive. Reshape its outline by hand (drag a
+point, bend it with an envelope, smooth it) or break it apart, and it becomes an ordinary shape:
+its options leave Properties.
 
 ### The Pen
 
@@ -469,7 +516,7 @@ Both dialogs remember what you entered. Each command is one undo step.
 
 ### Smoothing, straightening and optimizing curves
 
-**Modify › Shape** also has three curve clean-up commands for selected lines and fill outlines.
+**Modify › Shape** also has curve clean-up commands for selected lines and fill outlines.
 
 **Smooth** softens bends and evens out small bumps, softening sharp corners a little each time
 while keeping open endpoints in place. Run it again to smooth further; nearby segments that fit
@@ -482,6 +529,14 @@ to their chord, collapsing nearly collinear line runs. Run it again to flatten c
 **Strength** (0–100 %) controls how far a refitted curve may move from the original; turn on
 **Multiple passes** to keep simplifying until the point count stops dropping. The dialog remembers
 its last settings.
+
+**Advanced Smooth…** smooths only some corners, chosen by their angle. A corner's angle is the
+one between the two lines that meet there: 180° where the outline runs straight through, near 0°
+at a sharp spike. **Smooth angle below** takes the corners at least that sharp, and **Smooth
+angle above** the ones at least that open (the small bumps of a hand-drawn line, say); turn one
+off to leave those corners exactly as they are. **Smoothing strength** is how much each pass
+does. **Advanced Straighten…** is Straighten with a **Straighten strength**. Both remember their
+last settings.
 
 Lines keep their stroke width, caps, joins, dashes and width profile; fills keep their paint.
 Raw shapes merge back into the drawing and drawing objects stay objects. Each command is one
@@ -582,6 +637,24 @@ shapes from then on, as in Animate, so there is nothing to delete (Animate's Del
 isn't needed). Symbols, text, groups and bitmaps can't be bent: break them apart first. Artwork with an Asset
 Warp mesh can't either: remove its warp first.
 
+### Distort
+
+**Modify › Transform › Distort** reshapes the selected shapes and drawing objects by a frame
+with four corners. The frame appears around them, with the Free Transform tool: drag a
+**square** to move a corner, or a **circle** to move a whole side. Hold **Shift** while dragging
+a corner to taper: the corner next to it along the drag moves the other way by as much. Each
+drag is one undo step, and the distortion ends as an envelope does, when you select something
+else or pick another tool.
+
+Everything inside keeps its share of the way across and down the frame, so the frame's sides
+stay straight and lines inside it bend unless the frame's opposite sides are parallel.
+
+A gradient or bitmap fill is placed by one matrix and can't bend. While the frame's opposite
+sides are parallel the distortion is that one matrix, and the fill follows it exactly. For any
+other frame the fill stays where it was on the stage, and the status bar says so; move it with
+the Gradient Transform tool. Symbols, text, groups and bitmaps can't be distorted: break them
+apart first.
+
 ## Copying, arranging and aligning
 
 ### Clipboard and duplicates
@@ -671,7 +744,8 @@ animate the colour effect too (see [Tweens](tweens.md)).
 Movie clip and button instances can also have **Filters** and **Blending**, as in Animate.
 Convert your artwork to a movie clip symbol first (see
 [Symbols and the Library](symbols-and-library.md)). Text takes filters as it is, with no
-symbol needed (see [Text](text.md#filters-on-text)).
+symbol needed (see [Text](text.md#filters-on-text)). A whole layer, or one keyframe of it, can
+have them too, whatever is drawn on it (see [Layer effects](timeline.md#layer-effects)).
 
 **Filters**: choose **Add filter** under Filters in Properties, and stack as many as you like:
 **Drop Shadow**, **Blur**, **Glow**, **Bevel**, **Gradient Glow**, **Gradient Bevel** and
@@ -766,7 +840,9 @@ Not in AniCraft yet: gradient and bitmap strokes; a transformation point that a 
 or a drawing object keeps after it is deselected, the transformation point of instances in
 Animate files, and transformation points and origins with Edit Multiple Frames; picking a colour
 from outside the AniCraft window; previews in the Expand Fill and Soften Fill Edges dialogs; swatch folders, bitmap swatches and the
-swatches inside Animate files; moving the Envelope's handles from the keyboard; reading a
+swatches inside Animate files; moving the Envelope's and Distort's handles from the keyboard; handles on the stage for a
+primitive's corner radius and angles (they are in Properties), and primitives read from Animate
+files; a live preview in the Advanced Smooth and Advanced Straighten dialogs; reading a
 pen's tilt on Windows, macOS and Linux (the brushes' tilt settings are ready for it); bitmap
 and art brushes; and Animate's ragged, stipple and hatched line styles (drawn
 solid when you open an Animate file).

@@ -1501,7 +1501,7 @@ mod tests {
             stroke: Some(Stroke::new(Rgba::hex(0x00ff00), 10.0).with_profile(ProfilePreset::TaperEnd.profile())),
             fill_rule: FillRule::NonZero,
             merge: false,
-            warp: None,
+            warp: None, primitive: None,
         };
         let el = Element {
             id: ElementId(77),
@@ -1531,7 +1531,7 @@ mod tests {
                 stroke: Some(st),
                 fill_rule: FillRule::NonZero,
                 merge: false,
-                warp: None,
+                warp: None, primitive: None,
             };
             let el = Element {
                 id: ElementId(77),
