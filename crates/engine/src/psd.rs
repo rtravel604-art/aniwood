@@ -78,6 +78,12 @@ fn import_with_budget(s: &mut Session, path: &std::path::Path, bytes: &[u8], bud
         if let Some((bmp, layer)) = build_layer(collector.s, name, true, 1.0, img) {
             collector.bitmaps.push(bmp);
             layers.push(layer);
+            if let Some((block, err)) = psd.unreadable_layer_block() {
+                collector.notes.push(format!(
+                    "Source layers ({}) could not be read ({err}); imported the merged composite image instead.",
+                    String::from_utf8_lossy(&block.key)
+                ));
+            }
         } else {
             collector.skipped += 1;
         }
@@ -1830,6 +1836,48 @@ mod tests {
             let extra32 = super::layer_transient_decode_bytes(7500, 7500, 32, super::ColorMode::Rgb, rec16).unwrap_or(u64::MAX);
             assert_eq!(out16 + extra32, 450_000_000 + super::ZIP_SCRATCH_BYTES);
             assert!(out16 + extra32 <= super::MAX_DECODED_PSD_BYTES);
+        }
+    }
+
+    #[test]
+    fn unreadable_layer_block_reports_note_while_genuinely_flattened_stays_silent() {
+        // Genuinely flattened PSD produces an empty report.
+        let mut flat = PsdBuilder::new(4, 4);
+        flat.composite(PixelData::Rgba8([10, 20, 30, 255].repeat(16)));
+        let flat_path = std::env::temp_dir().join(format!("anicraft-psd-gen-flat-{}.psd", std::process::id()));
+        assert!(std::fs::write(&flat_path, flat.to_bytes().unwrap_or_default()).is_ok());
+        let mut s_flat = Session::new(anicraft_doc::Document::default());
+        let res_flat = s_flat.execute("file.import", &json!({"path": flat_path.display().to_string()}));
+        let _ = std::fs::remove_file(&flat_path);
+        assert!(res_flat.is_ok());
+        if let Ok(v) = res_flat {
+            assert_eq!(v["report"], "", "genuinely flattened PSD should have an empty report: {v}");
+        }
+
+        // Flattened-looking PSD with an unreadable Lr16 block discloses that source layers were unreadable.
+        let mut b = PsdBuilder::new(4, 4);
+        b.composite(PixelData::Rgba8([10, 20, 30, 255].repeat(16)));
+        let Ok(mut psd) = b.build() else {
+            return;
+        };
+        psd.global_blocks.push(craft_psd::TaggedBlock {
+            signature: *b"8BIM",
+            key: *b"Lr16",
+            data: vec![0, 1],
+            padding: None,
+            stored: None,
+        });
+        let lr16_path = std::env::temp_dir().join(format!("anicraft-psd-unreadable-lr16-{}.psd", std::process::id()));
+        assert!(std::fs::write(&lr16_path, psd.to_bytes().unwrap_or_default()).is_ok());
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let res = s.execute("file.import", &json!({"path": lr16_path.display().to_string()}));
+        let _ = std::fs::remove_file(&lr16_path);
+        assert!(res.is_ok());
+        if let Ok(v) = res {
+            assert_eq!(s.doc.bitmaps.len(), 1);
+            let report = v["report"].as_str().unwrap_or("");
+            assert!(report.contains("Lr16"), "report should identify unreadable block key: {report}");
+            assert!(report.contains("could not be read") && report.contains("merged composite"), "report should disclose fallback to merged composite: {report}");
         }
     }
 }
