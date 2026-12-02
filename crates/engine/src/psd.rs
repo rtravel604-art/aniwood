@@ -447,6 +447,7 @@ impl Collector<'_> {
                             visible,
                             parent_alpha,
                             base_own_alpha: own_alpha,
+                            base_charge: layer_charge,
                             img,
                             clipped_names: Vec::new(),
                             hidden_clipped: Vec::new(),
@@ -457,6 +458,7 @@ impl Collector<'_> {
                             self.bitmaps.push(bmp);
                             out.push(psd_layer);
                         } else {
+                            self.release_bytes(layer_charge);
                             self.skipped += 1;
                         }
                     }
@@ -500,6 +502,7 @@ impl Collector<'_> {
                 ));
             }
         } else {
+            self.release_bytes(stack.base_charge);
             self.skipped += 1 + stack.clipped_names.len();
         }
         if !stack.hidden_clipped.is_empty() {
@@ -567,6 +570,7 @@ struct PendingClipStack {
     visible: bool,
     parent_alpha: f32,
     base_own_alpha: f32,
+    base_charge: u64,
     img: RgbaImage,
     clipped_names: Vec<String>,
     hidden_clipped: Vec<String>,
@@ -2178,6 +2182,46 @@ mod tests {
         if let Ok(imp) = res {
             assert_eq!(imp.layers.len(), 1);
             assert_eq!(imp.layers[0].name, "Base");
+        }
+    }
+
+    #[test]
+    fn failed_bitmap_storage_releases_budget_for_subsequent_layers() {
+        // Standalone 9000x1 layer (36,000 B) fails Bitmap::from_rgba_stored (> 8192) and must
+        // release its 36,000 B charge so a subsequent 4x4 layer (64 B) fits inside a 36,020 B budget.
+        let mut b1 = PsdBuilder::new(9000, 4);
+        b1.push_layer(LayerSpec::new("TooWide", 0, 0, 9000, 1, PixelData::Rgba8([255, 0, 0, 255].repeat(9000))));
+        b1.push_layer(LayerSpec::new("ValidAfter", 0, 1, 4, 4, PixelData::Rgba8([0, 255, 0, 255].repeat(16))));
+        b1.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(9000 * 4)));
+        let bytes1 = b1.to_bytes().unwrap_or_default();
+
+        let mut s1 = Session::new(anicraft_doc::Document::default());
+        let res1 = super::import_with_budget(&mut s1, std::path::Path::new("standalone_release.psd"), &bytes1, 36_020);
+        assert!(res1.is_ok(), "standalone storage failure must release its budget charge");
+        if let Ok(imp) = res1 {
+            assert_eq!(imp.layers.len(), 1);
+            assert_eq!(imp.layers[0].name, "ValidAfter");
+            assert_eq!(imp.skipped, 1);
+        }
+
+        // Clipping-stack 9000x1 base (36,000 B) + 4x1 clipped child (16 B) fails flush_clip_stack
+        // storage and must release the base charge so a subsequent 4x4 layer (64 B) fits in 36,020 B.
+        let mut b2 = PsdBuilder::new(9000, 4);
+        b2.push_layer(LayerSpec::new("TooWideBase", 0, 0, 9000, 1, PixelData::Rgba8([0, 0, 255, 255].repeat(9000))));
+        let mut clipped = LayerSpec::new("WideClipped", 0, 0, 4, 1, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        clipped.clipping = true;
+        b2.push_layer(clipped);
+        b2.push_layer(LayerSpec::new("ValidAfterStack", 0, 1, 4, 4, PixelData::Rgba8([0, 255, 0, 255].repeat(16))));
+        b2.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(9000 * 4)));
+        let bytes2 = b2.to_bytes().unwrap_or_default();
+
+        let mut s2 = Session::new(anicraft_doc::Document::default());
+        let res2 = super::import_with_budget(&mut s2, std::path::Path::new("stack_release.psd"), &bytes2, 36_020);
+        assert!(res2.is_ok(), "clipping stack storage failure must release its base budget charge");
+        if let Ok(imp) = res2 {
+            assert_eq!(imp.layers.len(), 1);
+            assert_eq!(imp.layers[0].name, "ValidAfterStack");
+            assert_eq!(imp.skipped, 2);
         }
     }
 }
