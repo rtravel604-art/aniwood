@@ -489,22 +489,22 @@ impl Collector<'_> {
                     verb,
                 ));
             }
-            if !stack.hidden_clipped.is_empty() {
-                let (noun, verb) = if stack.hidden_clipped.len() == 1 {
-                    ("layer", "was")
-                } else {
-                    ("layers", "were")
-                };
-                self.notes.push(format!(
-                    "Hidden clipped {} {} {} omitted from clipping stack \"{}\".",
-                    noun,
-                    format_quoted_list(&stack.hidden_clipped),
-                    verb,
-                    stack.name,
-                ));
-            }
         } else {
             self.skipped += 1 + stack.clipped_names.len();
+        }
+        if !stack.hidden_clipped.is_empty() {
+            let (noun, verb) = if stack.hidden_clipped.len() == 1 {
+                ("layer", "was")
+            } else {
+                ("layers", "were")
+            };
+            self.notes.push(format!(
+                "Hidden clipped {} {} {} omitted from clipping stack \"{}\".",
+                noun,
+                format_quoted_list(&stack.hidden_clipped),
+                verb,
+                stack.name,
+            ));
         }
     }
 }
@@ -2111,13 +2111,17 @@ mod tests {
     #[test]
     fn unwritable_clip_stack_bitmap_skips_base_and_clipped_children_without_flattening_note() {
         // 9000x1 base fits decode budget but exceeds Bitmap::MAX_EDGE (8192).
-        // Neither base nor clipped child can be stored; skipped must count both (2)
-        // and no false flattening note should appear alongside a valid sibling.
+        // Neither base nor clipped child can be stored; skipped must count base + visible clipped (2),
+        // hidden clipped child must still be disclosed, and no false flattening note should appear.
         let mut b = PsdBuilder::new(9000, 4);
         b.push_layer(LayerSpec::new("TooWideBase", 0, 0, 9000, 1, PixelData::Rgba8([0, 0, 255, 255].repeat(9000))));
         let mut clipped = LayerSpec::new("WideClipped", 0, 0, 4, 1, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
         clipped.clipping = true;
         b.push_layer(clipped);
+        let mut hidden_clipped = LayerSpec::new("WideHidden", 0, 0, 4, 1, PixelData::Rgba8([255, 255, 0, 255].repeat(4)));
+        hidden_clipped.clipping = true;
+        hidden_clipped.visible = false;
+        b.push_layer(hidden_clipped);
         b.push_layer(LayerSpec::new("ValidSibling", 0, 1, 2, 2, PixelData::Rgba8([0, 255, 0, 255].repeat(4))));
         b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(9000 * 4)));
 
@@ -2129,7 +2133,9 @@ mod tests {
             assert_eq!(imp.layers[0].name, "ValidSibling");
             assert_eq!(imp.skipped, 2, "must count both base and composited clipped child as skipped");
             let summary = imp.report_summary();
-            assert_eq!(summary, "2 layers could not be imported.", "must not emit false flattening note: {summary}");
+            assert!(summary.contains("2 layers could not be imported."), "unexpected skipped summary: {summary}");
+            assert!(summary.contains("Hidden clipped layer \"WideHidden\" was omitted"), "must disclose omitted hidden clipped child on failure: {summary}");
+            assert!(!summary.contains("flattened into one bitmap"), "must not emit false flattening note: {summary}");
         }
     }
 }
