@@ -346,9 +346,15 @@ impl Collector<'_> {
                         continue;
                     }
                     self.visited_non_empty += 1;
-                    if is_clipped && pending_clip.is_none() {
-                        self.skipped += 1;
-                        continue;
+                    if is_clipped {
+                        let Some(stack) = &mut pending_clip else {
+                            self.skipped += 1;
+                            continue;
+                        };
+                        if !layer.record.is_visible() {
+                            stack.hidden_clipped.push(display_name(&layer.name(), "Layer", *index));
+                            continue;
+                        }
                     }
                     self.admit_pixels(rw as u64, rh as u64)?;
                     let has_mask = self.admit_user_mask(layer.record, psd.header.depth)?;
@@ -370,7 +376,12 @@ impl Collector<'_> {
                     };
                     if has_mask {
                         match layer.user_mask() {
-                            Some(Ok(mask)) => apply_user_mask(&mut img, &mask, user_mask_is_relative(layer.record)),
+                            Some(Ok(mask)) => apply_user_mask(
+                                &mut img,
+                                &mask,
+                                user_mask_is_relative(layer.record),
+                                user_mask_is_inverted(layer.record),
+                            ),
                             Some(Err(err)) => {
                                 self.skipped += 1;
                                 self.notes.push(format!("Skipped layer '{name}': failed to decode user mask ({err})."));
@@ -590,7 +601,11 @@ fn has_enabled_user_mask(record: &LayerRecord) -> bool {
     selected_user_mask_flags(record).is_some_and(|flags| flags & LayerMask::FLAG_DISABLED == 0)
 }
 
-fn apply_user_mask(img: &mut RgbaImage, mask: &GrayImage, relative: bool) {
+fn user_mask_is_inverted(record: &LayerRecord) -> bool {
+    selected_user_mask_flags(record).is_some_and(|flags| flags & LayerMask::FLAG_INVERT != 0)
+}
+
+fn apply_user_mask(img: &mut RgbaImage, mask: &GrayImage, relative: bool, inverted: bool) {
     let (iw, ih) = (img.width as usize, img.height as usize);
     let (m_left, m_top) = if relative {
         (i64::from(mask.left) + i64::from(img.left), i64::from(mask.top) + i64::from(img.top))
@@ -611,6 +626,7 @@ fn apply_user_mask(img: &mut RgbaImage, mask: &GrayImage, relative: bool) {
             } else {
                 mask.default_value
             };
+            let m = if inverted { 255 - m } else { m };
             let idx = (ly * iw + lx) * 4 + 3;
             if let Some(a) = img.data.get_mut(idx) {
                 *a = ((u16::from(*a) * u16::from(m) + 127) / 255) as u8;
@@ -1949,6 +1965,87 @@ mod tests {
             assert!(report.contains("Multiply"), "report should name the unsupported blend mode: {report}");
             assert!(!report.contains("BlueBase"), "Normal layer should not be reported: {report}");
         }
+    }
+
+    #[test]
+    fn hidden_clipped_layer_with_oversized_mask_is_omitted_without_failing_import() {
+        let mut b = PsdBuilder::new(4, 4);
+        b.push_layer(LayerSpec::new("Base", 0, 0, 2, 2, PixelData::Rgba8([0, 0, 255, 255].repeat(4))));
+        let mut hidden_clip = LayerSpec::new("HugeHidden", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        hidden_clip.clipping = true;
+        hidden_clip.visible = false;
+        hidden_clip.mask = Some(MaskSpec {
+            rect: craft_psd::Rect { top: 0, left: 0, bottom: 2, right: 2 },
+            data: vec![255; 4],
+            default_color: 0,
+            disabled: false,
+        });
+        b.push_layer(hidden_clip);
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let Ok(mut psd) = b.build() else {
+            return;
+        };
+        if let Some(rec) = psd.layers_mut().iter_mut().find(|r| r.name() == "HugeHidden")
+            && let MaskData::Mask(m) = &mut rec.mask
+        {
+            m.rect = craft_psd::Rect { top: 0, left: 0, bottom: 25000, right: 25000 };
+        }
+
+        let path = std::env::temp_dir().join(format!("anicraft-psd-hidden-clip-mask-{}.psd", std::process::id()));
+        assert!(std::fs::write(&path, psd.to_bytes().unwrap_or_default()).is_ok());
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let res = s.execute("file.import", &json!({"path": path.display().to_string()}));
+        let _ = std::fs::remove_file(&path);
+
+        assert!(res.is_ok(), "hidden clipped layer with oversized mask must be omitted, not fail the import");
+        if let Ok(v) = res {
+            assert!(s.timeline().layers.iter().any(|l| l.name == "Base"), "base layer should import");
+            let report = v["report"].as_str().unwrap_or("");
+            assert!(report.contains("Hidden clipped layer \"HugeHidden\" was omitted"), "report should disclose omitted hidden clipped layer: {report}");
+        }
+    }
+
+    #[test]
+    fn inverted_user_mask_inverts_samples_and_default_value_while_disabled_stays_ignored() {
+        let pixel = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 4 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+
+        // Enabled 1x1 white mask (255) at (0,0) with black default (0) and FLAG_INVERT on 2x1 opaque red:
+        // (0,0) becomes 0 (transparent), (1,0) becomes 255 (opaque red).
+        let mut b = PsdBuilder::new(4, 4);
+        let mut layer = LayerSpec::new("Inverted", 0, 0, 2, 1, PixelData::Rgba8([255, 0, 0, 255].repeat(2)));
+        layer.mask = Some(MaskSpec {
+            rect: craft_psd::Rect { top: 0, left: 0, bottom: 1, right: 1 },
+            data: vec![255],
+            default_color: 0,
+            disabled: false,
+        });
+        b.push_layer(layer);
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let Ok(mut psd) = b.build() else {
+            return;
+        };
+        if let Some(rec) = psd.layers_mut().get_mut(0)
+            && let MaskData::Mask(m) = &mut rec.mask
+        {
+            m.flags |= super::LayerMask::FLAG_INVERT;
+        }
+        let rgba = render_psd_bytes(&psd.to_bytes().unwrap_or_default());
+        assert_eq!(pixel(&rgba, 0, 0), [0, 0, 0, 0], "inverted white mask sample must hide pixel");
+        assert_eq!(pixel(&rgba, 1, 0), [255, 0, 0, 255], "inverted black default must reveal outside pixel");
+
+        // Disabled + inverted white mask stays ignored (both pixels remain opaque red).
+        if let Some(rec) = psd.layers_mut().get_mut(0)
+            && let MaskData::Mask(m) = &mut rec.mask
+        {
+            m.flags |= super::LayerMask::FLAG_DISABLED;
+        }
+        let rgba_dis = render_psd_bytes(&psd.to_bytes().unwrap_or_default());
+        assert_eq!(pixel(&rgba_dis, 0, 0), [255, 0, 0, 255], "disabled inverted mask must stay ignored");
+        assert_eq!(pixel(&rgba_dis, 1, 0), [255, 0, 0, 255]);
     }
 }
 
