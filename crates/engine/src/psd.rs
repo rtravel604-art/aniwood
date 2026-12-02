@@ -241,21 +241,26 @@ impl Collector<'_> {
         Ok(())
     }
 
-    fn admit_pixels(&mut self, width: u64, height: u64) -> Result<()> {
-        let layer_bytes = layer_rgba_bytes(width, height).ok_or_else(|| self.budget_error())?;
-        self.admit_bytes(layer_bytes)
+    fn release_bytes(&mut self, bytes: u64) {
+        self.decoded_bytes = self.decoded_bytes.saturating_sub(bytes);
     }
 
-    fn admit_user_mask(&mut self, record: &LayerRecord, depth: u16) -> Result<bool> {
+    fn admit_pixels(&mut self, width: u64, height: u64) -> Result<u64> {
+        let layer_bytes = layer_rgba_bytes(width, height).ok_or_else(|| self.budget_error())?;
+        self.admit_bytes(layer_bytes)?;
+        Ok(layer_bytes)
+    }
+
+    fn admit_user_mask(&mut self, record: &LayerRecord, depth: u16) -> Result<Option<u64>> {
         if user_mask_is_disabled(record) {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(res) = user_mask_bytes(record, depth) else {
-            return Ok(false);
+            return Ok(None);
         };
         let mask_bytes = res.map_err(|()| self.budget_error())?;
         self.admit_bytes(mask_bytes)?;
-        Ok(true)
+        Ok(Some(mask_bytes))
     }
 
     fn check_peak_bytes(&self, transient_bytes: u64) -> Result<()> {
@@ -376,8 +381,9 @@ impl Collector<'_> {
                             continue;
                         }
                     }
-                    self.admit_pixels(rw as u64, rh as u64)?;
-                    let has_mask = self.admit_user_mask(layer.record, psd.header.depth)?;
+                    let pixel_bytes = self.admit_pixels(rw as u64, rh as u64)?;
+                    let mask_bytes = self.admit_user_mask(layer.record, psd.header.depth)?;
+                    let layer_charge = pixel_bytes + mask_bytes.unwrap_or(0);
                     let Some(transient_bytes) = layer_transient_decode_bytes(
                         rw as u64,
                         rh as u64,
@@ -385,16 +391,18 @@ impl Collector<'_> {
                         psd.header.color_mode,
                         layer.record,
                     ) else {
+                        self.release_bytes(layer_charge);
                         self.skipped += 1;
                         continue;
                     };
                     self.check_peak_bytes(transient_bytes)?;
                     let name = display_name(&layer.name(), "Layer", *index);
                     let Ok(mut img) = layer.rgba8() else {
+                        self.release_bytes(layer_charge);
                         self.skipped += 1;
                         continue;
                     };
-                    if has_mask {
+                    if mask_bytes.is_some() {
                         match layer.user_mask() {
                             Some(Ok(mask)) => apply_user_mask(
                                 &mut img,
@@ -403,6 +411,7 @@ impl Collector<'_> {
                                 user_mask_is_inverted(layer.record),
                             ),
                             Some(Err(err)) => {
+                                self.release_bytes(layer_charge);
                                 self.skipped += 1;
                                 self.notes.push(format!("Skipped layer '{name}': failed to decode user mask ({err})."));
                                 continue;
@@ -429,6 +438,7 @@ impl Collector<'_> {
                         } else {
                             self.skipped += 1;
                         }
+                        self.release_bytes(layer_charge);
                         continue;
                     }
                     if has_clipped {
@@ -2138,6 +2148,36 @@ mod tests {
             assert!(summary.contains("2 layers could not be imported."), "unexpected skipped summary: {summary}");
             assert!(summary.contains("Hidden clipped layer \"WideHidden\" was omitted"), "must disclose omitted hidden clipped child on failure: {summary}");
             assert!(!summary.contains("flattened into one bitmap"), "must not emit false flattening note: {summary}");
+        }
+    }
+
+    #[test]
+    fn many_visible_clipped_layers_release_budget_after_compositing() {
+        // Base 4x4 RGBA (64 B) + 5 visible clipped 4x4 RGBA layers (64 B each, 320 B cumulative).
+        // Retained peak at any moment is at most base (64 B) + one clipped layer (64 B) = 128 B
+        // (plus 24 B for a 4x4 8-bit user mask = 152 B), so a 160 B budget must succeed.
+        let mut b = PsdBuilder::new(4, 4);
+        b.push_layer(LayerSpec::new("Base", 0, 0, 4, 4, PixelData::Rgba8([0, 0, 255, 255].repeat(16))));
+        for i in 0..5 {
+            let mut clipped = LayerSpec::new(format!("Clip{i}"), 0, 0, 4, 4, PixelData::Rgba8([255, 0, 0, 128].repeat(16)));
+            clipped.clipping = true;
+            clipped.mask = Some(MaskSpec {
+                rect: craft_psd::Rect { top: 0, left: 0, bottom: 4, right: 4 },
+                data: vec![255; 16],
+                default_color: 0,
+                disabled: false,
+            });
+            b.push_layer(clipped);
+        }
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let bytes = b.to_bytes().unwrap_or_default();
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let res = super::import_with_budget(&mut s, std::path::Path::new("many_clipped.psd"), &bytes, 160);
+        assert!(res.is_ok(), "clipped layers should release their budget charge after compositing into the stack");
+        if let Ok(imp) = res {
+            assert_eq!(imp.layers.len(), 1);
+            assert_eq!(imp.layers[0].name, "Base");
         }
     }
 }
