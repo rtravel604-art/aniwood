@@ -207,6 +207,12 @@ impl Collector<'_> {
                 LayerNode::Group { index, children, .. } => {
                     self.flush_clip_stack(&mut pending_clip, out);
                     if let Some(rec) = psd.layers().get(*index)
+                        && has_enabled_user_mask(rec)
+                    {
+                        let name = display_name(&rec.name(), "Group", *index);
+                        self.notes.push(format!("Group '{name}' has a raster mask that was omitted."));
+                    }
+                    if let Some(rec) = psd.layers().get(*index)
                         && rec.blend_mode == BlendMode::Normal
                         && rec.opacity < 255
                     {
@@ -500,6 +506,10 @@ fn user_mask_is_relative(record: &LayerRecord) -> bool {
 
 fn user_mask_is_disabled(record: &LayerRecord) -> bool {
     selected_user_mask_flags(record).is_some_and(|flags| flags & LayerMask::FLAG_DISABLED != 0)
+}
+
+fn has_enabled_user_mask(record: &LayerRecord) -> bool {
+    selected_user_mask_flags(record).is_some_and(|flags| flags & LayerMask::FLAG_DISABLED == 0)
 }
 
 fn apply_user_mask(img: &mut RgbaImage, mask: &GrayImage, relative: bool) {
@@ -1559,6 +1569,121 @@ mod tests {
         let _ = std::fs::remove_file(&flat_path);
         assert!(res_flat.is_ok());
         assert!(s_flat.timeline().layers.iter().any(|l| l.name == flat_stem), "flattened PSD should fall back to filename stem");
+    }
+
+    fn attach_group_user_mask(psd: &mut craft_psd::PsdFile, group_name: &str, disabled: bool) {
+        let mut donor = PsdBuilder::new(4, 4);
+        let mut donor_layer = LayerSpec::new("Donor", 0, 0, 2, 2, PixelData::Rgba8([0, 0, 0, 255].repeat(4)));
+        donor_layer.mask = Some(MaskSpec {
+            rect: craft_psd::Rect { top: 0, left: 0, bottom: 2, right: 2 },
+            data: vec![0; 4],
+            default_color: 0,
+            disabled,
+        });
+        donor.push_layer(donor_layer);
+        donor.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let Ok(mut donor_psd) = donor.build() else {
+            return;
+        };
+        let Some(donor_rec) = donor_psd.layers_mut().pop() else {
+            return;
+        };
+        let mask_ch = donor_rec.channels.into_iter().find(|c| c.id == super::CHANNEL_USER_MASK);
+        if let Some(group_rec) = psd.layers_mut().iter_mut().find(|r| r.name() == group_name) {
+            group_rec.mask = donor_rec.mask;
+            if let Some(ch) = mask_ch {
+                group_rec.channels.push(ch);
+            }
+        }
+    }
+
+    #[test]
+    fn group_with_enabled_raster_mask_reports_omitted_note_and_imports_child() {
+        let mut b = PsdBuilder::new(4, 4);
+        b.begin_group(GroupSpec {
+            name: "MaskedGroup".into(),
+            opacity: 255,
+            blend_mode: super::BlendMode::Normal,
+            visible: true,
+            open: true,
+        });
+        b.push_layer(LayerSpec::new("RedChild", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4))));
+        assert!(b.end_group().is_ok());
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let built = b.build();
+        assert!(built.is_ok());
+        let Ok(mut psd) = built else {
+            return;
+        };
+        attach_group_user_mask(&mut psd, "MaskedGroup", false);
+
+        let path = std::env::temp_dir().join(format!("anicraft-psd-group-mask-{}.psd", std::process::id()));
+        assert!(std::fs::write(&path, psd.to_bytes().unwrap_or_default()).is_ok());
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let res = s.execute("file.import", &json!({"path": path.display().to_string(), "x": 0.0, "y": 0.0}));
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_ok());
+        if let Ok(v) = res {
+            assert!(s.timeline().layers.iter().any(|l| l.name == "RedChild"), "child layer should still import");
+            let report = v["report"].as_str().unwrap_or("");
+            assert!(report.contains("MaskedGroup"), "report should name the group: {report}");
+            assert!(report.contains("raster mask") && report.contains("omitted"), "report should state the group raster mask was omitted: {report}");
+        }
+    }
+
+    #[test]
+    fn group_with_disabled_or_no_raster_mask_produces_no_note() {
+        // Disabled mask on group produces no note.
+        let mut b_dis = PsdBuilder::new(4, 4);
+        b_dis.begin_group(GroupSpec {
+            name: "DisabledMaskGroup".into(),
+            opacity: 255,
+            blend_mode: super::BlendMode::Normal,
+            visible: true,
+            open: true,
+        });
+        b_dis.push_layer(LayerSpec::new("RedChild", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4))));
+        assert!(b_dis.end_group().is_ok());
+        b_dis.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let built_dis = b_dis.build();
+        assert!(built_dis.is_ok());
+        if let Ok(mut psd_dis) = built_dis {
+            attach_group_user_mask(&mut psd_dis, "DisabledMaskGroup", true);
+            let path = std::env::temp_dir().join(format!("anicraft-psd-group-dis-mask-{}.psd", std::process::id()));
+            assert!(std::fs::write(&path, psd_dis.to_bytes().unwrap_or_default()).is_ok());
+            let mut s = Session::new(anicraft_doc::Document::default());
+            let res = s.execute("file.import", &json!({"path": path.display().to_string(), "x": 0.0, "y": 0.0}));
+            let _ = std::fs::remove_file(&path);
+            assert!(res.is_ok());
+            if let Ok(v) = res {
+                assert_eq!(v["report"], "", "disabled group mask should produce no note: {v}");
+            }
+        }
+
+        // Unmasked group produces no note.
+        let mut b_none = PsdBuilder::new(4, 4);
+        b_none.begin_group(GroupSpec {
+            name: "UnmaskedGroup".into(),
+            opacity: 255,
+            blend_mode: super::BlendMode::Normal,
+            visible: true,
+            open: true,
+        });
+        b_none.push_layer(LayerSpec::new("RedChild", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4))));
+        assert!(b_none.end_group().is_ok());
+        b_none.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let path = std::env::temp_dir().join(format!("anicraft-psd-group-no-mask-{}.psd", std::process::id()));
+        assert!(std::fs::write(&path, b_none.to_bytes().unwrap_or_default()).is_ok());
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let res = s.execute("file.import", &json!({"path": path.display().to_string(), "x": 0.0, "y": 0.0}));
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_ok());
+        if let Ok(v) = res {
+            assert_eq!(v["report"], "", "unmasked group should produce no note: {v}");
+        }
     }
 }
 
