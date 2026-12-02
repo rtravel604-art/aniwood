@@ -4,8 +4,8 @@ use crate::{EngineError, Result, Session};
 use anicraft_doc::{Bitmap, BitmapId, ElementKind, Paint, Shape};
 use anicraft_geom::{Affine, FillRule, Path};
 use anicraft_svg::ImportedElement;
-use craft_psd::layer::{CHANNEL_REAL_USER_MASK, CHANNEL_USER_MASK, LayerMask};
-use craft_psd::{BlendMode, GrayImage, LayerNode, LayerRecord, PsdFile, RgbaImage, SectionType};
+use craft_psd::layer::{CHANNEL_REAL_USER_MASK, CHANNEL_TRANSPARENCY, CHANNEL_USER_MASK, LayerMask};
+use craft_psd::{BlendMode, ColorMode, GrayImage, LayerNode, LayerRecord, PsdFile, RgbaImage, SectionType};
 use std::sync::Arc;
 
 /// Maximum group nesting depth traversed when importing a PSD.
@@ -129,6 +129,21 @@ fn native_plane_bytes(w: u64, h: u64, depth: u16) -> Option<u64> {
     }
 }
 
+/// Peak transient channel-plane bytes held by `Layer::rgba8` alongside the RGBA8 output.
+fn layer_transient_decode_bytes(width: u64, height: u64, depth: u16, color_mode: ColorMode, record: &LayerRecord) -> Option<u64> {
+    let pixels = width.checked_mul(height)?;
+    let color_channels = match color_mode {
+        ColorMode::Rgb | ColorMode::Lab => 3u64,
+        ColorMode::Cmyk => 4,
+        ColorMode::Grayscale | ColorMode::Indexed | ColorMode::Bitmap | ColorMode::Duotone => 1,
+        _ => return None,
+    };
+    let has_alpha = u64::from(record.channel(CHANNEL_TRANSPARENCY).is_some());
+    let converted_planes = pixels.checked_mul(color_channels + has_alpha)?;
+    let native_scratch = if depth == 8 { 0 } else { native_plane_bytes(width, height, depth)? };
+    converted_planes.checked_add(native_scratch)
+}
+
 /// Peak decoded byte size held simultaneously by `PsdFile::composite_rgba8`:
 /// all `channels` native planes at `depth`, converted 8-bit planes (when `depth != 8`),
 /// plus the 8-bit RGBA output buffer.
@@ -206,6 +221,16 @@ impl Collector<'_> {
         let mask_bytes = res.map_err(|()| self.budget_error())?;
         self.admit_bytes(mask_bytes)?;
         Ok(true)
+    }
+
+    fn check_peak_bytes(&self, transient_bytes: u64) -> Result<()> {
+        let Some(peak) = self.decoded_bytes.checked_add(transient_bytes) else {
+            return Err(self.budget_error());
+        };
+        if peak > MAX_DECODED_PSD_BYTES {
+            return Err(self.budget_error());
+        }
+        Ok(())
     }
 
     fn budget_error(&self) -> EngineError {
@@ -312,6 +337,17 @@ impl Collector<'_> {
                         self.skipped += 1;
                         continue;
                     }
+                    let Some(transient_bytes) = layer_transient_decode_bytes(
+                        rw as u64,
+                        rh as u64,
+                        psd.header.depth,
+                        psd.header.color_mode,
+                        layer.record,
+                    ) else {
+                        self.skipped += 1;
+                        continue;
+                    };
+                    self.check_peak_bytes(transient_bytes)?;
                     let name = display_name(&layer.name(), "Layer", *index);
                     let Ok(mut img) = layer.rgba8() else {
                         self.skipped += 1;
@@ -1730,6 +1766,37 @@ mod tests {
         let mut s_ok = Session::new(anicraft_doc::Document::default());
         let ok = super::import_with_budget(&mut s_ok, std::path::Path::new("flat16.psd"), &bytes, 256);
         assert!(ok.is_ok(), "flattened 16-bit PSD within full composite budget should import");
+    }
+
+    #[test]
+    fn import_to_stage_rejects_layer_whose_transient_decode_peak_exceeds_512_mib() {
+        // 11000x11000 RGBA8 output is ~462 MiB (< 512 MiB), but rgba8() retains 4 channel planes
+        // alongside the RGBA output (~923 MiB peak > 512 MiB) and must be rejected before decoding.
+        let mut b = PsdBuilder::new(4, 4);
+        b.push_layer(LayerSpec::new("TransientHuge", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4))));
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+        let built = b.build();
+        assert!(built.is_ok());
+        let Ok(mut psd) = built else {
+            return;
+        };
+        if let Some(rec) = psd.layers_mut().get_mut(0) {
+            rec.rect = craft_psd::Rect { top: 0, left: 0, bottom: 11000, right: 11000 };
+        }
+        let bytes = psd.to_bytes().unwrap_or_default();
+        assert!(!bytes.is_empty());
+
+        let path = std::env::temp_dir().join(format!("anicraft-psd-transient-peak-{}.psd", std::process::id()));
+        assert!(std::fs::write(&path, &bytes).is_ok());
+
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let before_layers = s.timeline().layers.len();
+        let res = s.execute("file.import", &json!({"path": path.display().to_string()}));
+        let _ = std::fs::remove_file(&path);
+
+        assert!(matches!(res, Err(crate::EngineError::Format(ref m)) if m.contains("512 MiB decoded pixel budget")));
+        assert_eq!(s.timeline().layers.len(), before_layers);
+        assert!(s.doc.bitmaps.is_empty());
     }
 }
 
