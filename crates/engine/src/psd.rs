@@ -345,13 +345,13 @@ impl Collector<'_> {
                     if rw <= 0 || rh <= 0 {
                         continue;
                     }
-                    self.admit_pixels(rw as u64, rh as u64)?;
-                    let has_mask = self.admit_user_mask(layer.record, psd.header.depth)?;
                     self.visited_non_empty += 1;
                     if is_clipped && pending_clip.is_none() {
                         self.skipped += 1;
                         continue;
                     }
+                    self.admit_pixels(rw as u64, rh as u64)?;
+                    let has_mask = self.admit_user_mask(layer.record, psd.header.depth)?;
                     let Some(transient_bytes) = layer_transient_decode_bytes(
                         rw as u64,
                         rh as u64,
@@ -381,6 +381,12 @@ impl Collector<'_> {
                     }
                     let own_alpha = (f32::from(layer.record.opacity) / 255.0).clamp(0.0, 1.0);
                     let visible = parent_visible && layer.record.is_visible();
+                    if layer.record.blend_mode != BlendMode::Normal && (!is_clipped || layer.record.is_visible()) {
+                        self.notes.push(format!(
+                            "Layer '{name}' uses unsupported blend mode {:?}; imported as Normal.",
+                            layer.record.blend_mode
+                        ));
+                    }
                     if is_clipped {
                         if let Some(stack) = &mut pending_clip {
                             if layer.record.is_visible() {
@@ -1878,6 +1884,70 @@ mod tests {
             let report = v["report"].as_str().unwrap_or("");
             assert!(report.contains("Lr16"), "report should identify unreadable block key: {report}");
             assert!(report.contains("could not be read") && report.contains("merged composite"), "report should disclose fallback to merged composite: {report}");
+        }
+    }
+
+    #[test]
+    fn orphan_clipped_layer_with_oversized_mask_is_skipped_without_failing_import() {
+        let mut b = PsdBuilder::new(4, 4);
+        b.push_layer(LayerSpec::new("Root", 0, 0, 2, 2, PixelData::Rgba8([0, 0, 255, 255].repeat(4))));
+        b.begin_group(GroupSpec::new("Folder"));
+        let mut orphan = LayerSpec::new("HugeOrphan", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        orphan.clipping = true;
+        orphan.mask = Some(MaskSpec {
+            rect: craft_psd::Rect { top: 0, left: 0, bottom: 2, right: 2 },
+            data: vec![255; 4],
+            default_color: 0,
+            disabled: false,
+        });
+        b.push_layer(orphan);
+        assert!(b.end_group().is_ok());
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let Ok(mut psd) = b.build() else {
+            return;
+        };
+        if let Some(rec) = psd.layers_mut().iter_mut().find(|r| r.name() == "HugeOrphan")
+            && let MaskData::Mask(m) = &mut rec.mask
+        {
+            m.rect = craft_psd::Rect { top: 0, left: 0, bottom: 25000, right: 25000 };
+        }
+
+        let path = std::env::temp_dir().join(format!("anicraft-psd-orphan-mask-{}.psd", std::process::id()));
+        assert!(std::fs::write(&path, psd.to_bytes().unwrap_or_default()).is_ok());
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let res = s.execute("file.import", &json!({"path": path.display().to_string()}));
+        let _ = std::fs::remove_file(&path);
+
+        assert!(res.is_ok(), "orphan clipped layer with oversized mask must be skipped, not fail the import");
+        if let Ok(v) = res {
+            assert!(s.timeline().layers.iter().any(|l| l.name == "Root"), "root layer should import");
+            assert_eq!(v["skipped"]["layer"], 1);
+            assert_eq!(v["report"], "1 layer could not be imported.");
+        }
+    }
+
+    #[test]
+    fn non_normal_raster_layer_blend_mode_reports_unsupported_diagnostic() {
+        let mut b = PsdBuilder::new(4, 4);
+        b.push_layer(LayerSpec::new("BlueBase", 0, 0, 2, 2, PixelData::Rgba8([0, 0, 255, 255].repeat(4))));
+        let mut mul = LayerSpec::new("RedMultiply", 0, 0, 2, 2, PixelData::Rgba8([255, 0, 0, 255].repeat(4)));
+        mul.blend_mode = super::BlendMode::Multiply;
+        b.push_layer(mul);
+        b.composite(PixelData::Rgba8([0, 0, 0, 0].repeat(16)));
+
+        let path = std::env::temp_dir().join(format!("anicraft-psd-layer-blend-{}.psd", std::process::id()));
+        assert!(std::fs::write(&path, b.to_bytes().unwrap_or_default()).is_ok());
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let res = s.execute("file.import", &json!({"path": path.display().to_string()}));
+        let _ = std::fs::remove_file(&path);
+
+        assert!(res.is_ok());
+        if let Ok(v) = res {
+            let report = v["report"].as_str().unwrap_or("");
+            assert!(report.contains("RedMultiply"), "report should name the non-Normal layer: {report}");
+            assert!(report.contains("Multiply"), "report should name the unsupported blend mode: {report}");
+            assert!(!report.contains("BlueBase"), "Normal layer should not be reported: {report}");
         }
     }
 }
