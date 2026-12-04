@@ -563,6 +563,8 @@ pub struct App {
     pub align_to_stage: bool,
     /// Whether swatch clicks set the stroke or the fill (the Colour and Swatches panels).
     pub colour_target: crate::swatches_panel::ColourTarget,
+    /// The swatch under the pointer this frame (#436); the stage shows it from the next frame.
+    pub paint_preview_next: Option<anicraft_engine::paint_preview::PaintPreview>,
     /// The swatch picked in the Swatches panel (Duplicate and Delete act on it).
     pub swatch_sel: Option<usize>,
     /// Subselection: selected anchors and handles.
@@ -960,6 +962,7 @@ impl App {
             bucket_gap: GapSize::default(),
             align_to_stage: false,
             colour_target: Default::default(),
+            paint_preview_next: None,
             swatch_sel: None,
             points: Vec::new(),
             width_sel: None,
@@ -5169,6 +5172,12 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Shows `p` on the stage while the pointer rests on its swatch (#436): set each frame by
+    /// the picker it is in, dropped the first frame nobody sets it. Never an edit.
+    pub(crate) fn preview_paint(&mut self, p: anicraft_engine::paint_preview::PaintPreview) {
+        self.paint_preview_next = Some(p);
+    }
+
     /// The file dialog's answer, once given, runs its command (through `request`: it may ask first).
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_file_dialog(&mut self) {
@@ -5196,6 +5205,12 @@ impl App {
     /// One frame of the whole interface. Needs no window, so tests run it headless.
     pub fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // The swatch the pointer rested on last frame, or none: the stage shows it (#436).
+        let preview = self.paint_preview_next.take();
+        if self.s.paint_preview != preview {
+            self.s.paint_preview = preview;
+            ctx.request_repaint();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let safe = crate::updates::safe_to_install(self);

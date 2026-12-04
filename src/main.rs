@@ -96,6 +96,8 @@ mod profile_root;
 mod recent;
 #[cfg(not(target_arch = "wasm32"))]
 mod remote;
+#[cfg(not(target_arch = "wasm32"))]
+mod agents;
 mod rich_edit;
 mod rulers;
 mod scale_grid;
@@ -214,6 +216,9 @@ fn run(attempt: startup::Attempt, file: Option<&Path>, shot: Option<PathBuf>, op
     i18n::force(look.lang.as_deref());
     let (session, report) = open_session(file);
     let file_given = file.map(Path::to_path_buf);
+    // Agents in the open window are a stable service, like the control port: a screenshot run and
+    // Nightly don't accept them.
+    let agents_allowed_here = shot.is_none() && platform::stable_services_allowed();
     eframe::run_native(
         platform::name(),
         options,
@@ -262,6 +267,10 @@ fn run(attempt: startup::Attempt, file: Option<&Path>, shot: Option<PathBuf>, op
             // `--control`: an assistant can edit this window live (ADR 0104).
             if let Some(port) = control {
                 remote::start(&mut a, &cc.egui_ctx, port);
+            } else if agents_allowed_here {
+                // Otherwise agents reach the window while the ArtCraft Launcher's switch names
+                // AniCraft (src/agents.rs); `--control` manages the connection itself, as before.
+                remote::start_agents(&mut a, &cc.egui_ctx);
             }
             a.open_panel(open.as_deref());
             match report {

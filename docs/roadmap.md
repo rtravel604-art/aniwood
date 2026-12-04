@@ -73,7 +73,7 @@ the changelog.
 | P-022 | **Done** ([ADR 0140](adr/0140-timeline-and-symbol-commands-and-a-sound-s-in-and-out-points.md)). A sound's in and out points: trim handles in Edit Envelope, Split Audio ([#502](https://github.com/storytold/anicraft/issues/502)), read from Animate files (XFL and the legacy format), played by every export. Left: Split Audio on Event sounds (the reference app's is Stream only too), and whether an Animate file's envelope times count from the in point (no file in the corpus has both) | Sound | M | | audio |
 | P-023 | Motion tweens from Animate files come in as motion tweens, with curves, eases and paths ([#659](https://github.com/storytold/anicraft/issues/659)) | Import, tweens | L | | xfl |
 | P-024 | Tools panel: tools grouped under one button with a flyout, a panel that reflows as it widens ([#198](https://github.com/storytold/anicraft/issues/198)), tool keys as the reference app's ([#246](https://github.com/storytold/anicraft/issues/246), [#168](https://github.com/storytold/anicraft/issues/168)) | Workspace | M | | shell |
-| P-025 | Colour: live preview on the artwork while pointing at a swatch ([#436](https://github.com/storytold/anicraft/issues/436)), swatches whose uses follow a change | Colour | S, M | | shell |
+| P-025 | Colour, what is left: swatches whose uses follow a change (the live preview on the artwork while pointing at a swatch is done, [#436](https://github.com/storytold/anicraft/issues/436)) | Colour | M | | shell |
 | P-027 | Effects on a layer and on a keyframe, what is left ([ADR 0141](adr/0141-effects-on-a-layer-and-a-keyframe-and-the-frame-picker.md) did the model, evaluation, commands, Properties, Layer Properties for several layers and every export): reading them from Animate files, which needs a corpus file that has them (none does); a mark on the timeline for a layer or span with effects; a folder's effects on the layers in it; a keyframe's effects as curves in the Motion Editor ([#464](https://github.com/storytold/anicraft/issues/464), [#60](https://github.com/storytold/anicraft/issues/60)) | Layers, filters | M | | doc |
 | P-028 | The Brush feels right: raw pressure-sensitive ink (outside PR [#336](https://github.com/storytold/anicraft/issues/336), [#287](https://github.com/storytold/anicraft/issues/287)); art and pattern brushes, and a brush with a stabiliser ([#631](https://github.com/storytold/anicraft/issues/631)), later | Tools | M | P-003 | stage |
 | P-029 | Stage view: turn the view (the Rotation tool), spring-loaded zoom, Time Scrub (from outside PR [#394](https://github.com/storytold/anicraft/issues/394)) | Workspace, tools | S each | [#394](https://github.com/storytold/anicraft/issues/394) split | stage |
@@ -431,7 +431,8 @@ each a candidate with its design:
   the swatch under the pointer. Showing it on the selection or the stage must not touch the
   document or undo: a session-level *preview override* (which paint of which elements, or the
   stage colour) applied where the display list is built, set by the picker each frame and
-  dropped when the pointer leaves; a click commits through the usual command.
+  dropped when the pointer leaves; a click commits through the usual command. Built this way
+  (`engine::paint_preview`).
 
 * **Squash and stretch for bones (#503, P-042).** A per-bone option: when IK or a pose changes a
   bone's length, scale what it carries along the bone and by the inverse across it (area kept),

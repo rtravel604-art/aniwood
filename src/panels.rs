@@ -6,6 +6,7 @@ use crate::theme::{Section, T, TARGET, TOOL_BUTTON, TOOL_ICON, Type, color, sect
 use anicraft_engine::doc::{ColorEffect, ColorStyle, ElementKind, LibraryItem, LineType, MAX_PATH_OFFSET, Paint, Rgba, SymbolKind, TextKind, evaluate_layer_elements};
 use crate::a11y::{self, Named};
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, Role, pos2, vec2};
+use anicraft_engine::paint_preview::PaintPreview;
 use serde_json::{Value, json};
 
 // ----- tools --------------------------------------------------------------------------------
@@ -489,6 +490,19 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
                     .on_hover_text(tr!("An assistant can edit this document through a control port on this computer. Its edits appear here at once and undo like your own. Started with --control; close AniCraft to turn it off."));
                 ui.add_space(12.0);
             }
+            // Agents in the open window (the ArtCraft Launcher's switch): in view while they can
+            // edit it, and when they can't although the switch lets them, with why.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(status) = crate::remote::agents_status(app) {
+                if let Some(problem) = status.problem.as_ref().filter(|p| !matches!(p, craft_automation::agents::LinkProblem::NotAllowed)) {
+                    ui.label(text(Type::Label, tr!("AI agents can't connect")).color(T.error)).on_hover_text(problem.to_string());
+                    ui.add_space(12.0);
+                } else if status.port.is_some() {
+                    ui.label(text(Type::Label, tr!("AI agents on")).color(T.text_faint))
+                        .on_hover_text(tr!("AI apps such as Claude can edit this document while ArtCraft Launcher › Settings › AI agents is on. Their edits appear here at once and undo like your own. Only programs on this computer can connect."));
+                    ui.add_space(12.0);
+                }
+            }
             if let Some(a) = crate::autosave::status(app, now) {
                 ui.label(small(a)).on_hover_text(tr!("A recovery copy of your unsaved work. If AniCraft closes unexpectedly, the next start offers it back."));
                 ui.add_space(12.0);
@@ -617,6 +631,11 @@ pub(crate) fn row_prose(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut eg
     crate::theme::form_row(ui, crate::theme::FORM_LABEL_DOCK, label, add);
 }
 
+/// A swatch's colour with the alpha the picker keeps.
+fn with_alpha(c: [u8; 3], a: f32) -> Rgba {
+    Rgba::new(f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0, a)
+}
+
 /// The Colour panel (ADR 0075): the stroke and fill colours new drawing uses, and, with
 /// something selected, the selection's (one undo step per change), with Swap and Black and
 /// White as in Animate.
@@ -626,8 +645,11 @@ pub(crate) fn colour_panel(app: &mut App, ui: &mut egui::Ui) {
     let (mut stroke, mut fill) = (rgba(st.stroke), rgba(st.fill));
     let (mut stroke_changed, mut fill_changed) = (false, false);
     let mut target = app.colour_target;
+    // The swatch under the pointer, previewed on the selection (#436).
+    let (mut stroke_hover, mut fill_hover) = (None, None);
     row(ui, tr!("Stroke"), |ui| {
         let r = crate::colour::button_alpha(ui, &mut stroke).named(tr!("Stroke colour"));
+        stroke_hover = crate::colour::hovered_swatch(ui.ctx(), &r);
         if r.clicked() {
             target = crate::swatches_panel::ColourTarget::Stroke;
         }
@@ -636,6 +658,7 @@ pub(crate) fn colour_panel(app: &mut App, ui: &mut egui::Ui) {
     });
     row(ui, tr!("Fill"), |ui| {
         let r = crate::colour::button_alpha(ui, &mut fill).named(tr!("Fill colour"));
+        fill_hover = crate::colour::hovered_swatch(ui.ctx(), &r);
         if r.clicked() {
             target = crate::swatches_panel::ColourTarget::Fill;
         }
@@ -654,6 +677,12 @@ pub(crate) fn colour_panel(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     app.colour_target = target;
+    if let Some(h) = stroke_hover {
+        app.preview_paint(PaintPreview::Stroke(with_alpha(h, f32::from(stroke[3]) / 255.0)));
+    }
+    if let Some(h) = fill_hover {
+        app.preview_paint(PaintPreview::Fill(with_alpha(h, f32::from(fill[3]) / 255.0)));
+    }
     crate::swatches_panel::target_toggle(app, ui);
     if !(stroke_changed || fill_changed) {
         ui.label(text(Type::Caption, if app.s.selection.is_empty() { tr!("New shapes and text use these colours.") } else { tr!("Changes apply to the selection and to new drawing.") }));
@@ -1519,6 +1548,9 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                 // The one colour picker, with the fill's type (ADR 0074): a gradient shows as its
                 // ramp here and is edited in the picker.
                 let (r, edit) = crate::colour_panel::swatch(ui, sh.fill.as_ref(), &bitmaps);
+                if let (Some(h), Some(Paint::Solid(c))) = (crate::colour::hovered_swatch(ui.ctx(), &r), &sh.fill) {
+                    app.preview_paint(PaintPreview::Fill(with_alpha(h, c.a)));
+                }
                 r.named(tr!("Fill colour")).on_hover_text(tr!("Fill: click for its colour and how clear it is, or a gradient or bitmap fill"));
                 match edit {
                     Some(crate::colour_panel::FillEdit::Solid(p)) => live(app, tr_noop!("Fill colour"), "element.set_fill", json!({"color": crate::colour::to_hex(p, true)})),
@@ -1557,7 +1589,11 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             let mut sc = rgba(sh.stroke.as_ref().map_or(app.s.style.stroke, |s| s.color));
             let mut sw = sh.stroke.as_ref().map_or(app.s.style.stroke_width, |s| s.width);
             row(ui, tr!("Stroke"), |ui| {
-                if crate::colour::button_alpha(ui, &mut sc).named(tr!("Stroke colour")).on_hover_text(tr!("Stroke colour: click to pick the colour and how clear it is")).changed() {
+                let r = crate::colour::button_alpha(ui, &mut sc);
+                if let Some(h) = crate::colour::hovered_swatch(ui.ctx(), &r).filter(|_| sh.stroke.is_some()) {
+                    app.preview_paint(PaintPreview::Stroke(with_alpha(h, f32::from(sc[3]) / 255.0)));
+                }
+                if r.named(tr!("Stroke colour")).on_hover_text(tr!("Stroke colour: click to pick the colour and how clear it is")).changed() {
                     live(app, tr_noop!("Stroke colour"), "element.set_stroke", json!({"color": crate::colour::to_hex(sc, true)}));
                 }
                 // On/off like the fill, so the width can stop at a hairline: dragging it all the
@@ -2958,7 +2994,11 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
         });
         let mut bg = rgb(st.background);
         row(ui, tr!("Stage"), |ui| {
-            if crate::colour::button(ui, &mut bg).named(tr!("Stage colour")).changed() {
+            let r = crate::colour::button(ui, &mut bg);
+            if let Some(h) = crate::colour::hovered_swatch(ui.ctx(), &r) {
+                app.preview_paint(PaintPreview::Stage(with_alpha(h, 1.0)));
+            }
+            if r.named(tr!("Stage colour")).changed() {
                 live(app, tr_noop!("Stage colour"), "doc.set_stage", json!({"background": hex(bg)}));
             }
             ui.label(text(Type::Data, trn!("{n} frame", "{n} frames", app.s.frame_count())).color(T.text_faint));

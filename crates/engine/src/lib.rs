@@ -81,6 +81,7 @@ pub mod selection;
 pub mod snap;
 pub mod trace;
 pub mod transfer;
+pub mod paint_preview;
 pub mod params;
 pub mod plugin_export;
 pub mod player;
@@ -476,6 +477,9 @@ pub struct Session {
     /// tint and opacity, or `None` for no overlay (the default; the app sets it from its theme).
     /// View state, like the playhead: never in the document or its undo history.
     pub hit_area: Option<(anicraft_doc::Rgba, f32)>,
+    /// The colour of the swatch under the pointer, shown on the stage alone (#436): view state,
+    /// never in the document or its undo history ([`paint_preview`]).
+    pub paint_preview: Option<paint_preview::PaintPreview>,
     /// The last picture of an open symbol in place, by its key (ADR 0045).
     picture_cache: RefCell<Option<(u64, Arc<editing::StagePicture>)>>,
     /// A publish this session runs: its Cancel and frame count, which exports check (ADR 0060).
@@ -624,6 +628,7 @@ impl Session {
             pending_cut: None,
             gesture_cut: None,
             hit_area: None,
+            paint_preview: None,
             picture_cache: RefCell::new(None),
             job: None,
             staged_video: None,

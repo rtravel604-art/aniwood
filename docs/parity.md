@@ -34,7 +34,7 @@ AniCraft is an independent, open-source project, and is not affiliated with or e
 | Workspace and panels | 24 | 5 | 3 | 2 |
 | Tools | 22 | 8 | 3 | 1 |
 | Drawing model | 19 | 3 | 1 | 0 |
-| Colour | 8 | 1 | 2 | 2 |
+| Colour | 9 | 1 | 1 | 2 |
 | Text | 9 | 4 | 5 | 2 |
 | Symbols and Library | 15 | 3 | 2 | 0 |
 | Timeline | 20 | 3 | 4 | 0 |
@@ -52,12 +52,12 @@ AniCraft is an independent, open-source project, and is not affiliated with or e
 | Accessibility | 4 | 2 | 1 | 0 |
 | Preferences and shortcuts | 6 | 2 | 0 | 1 |
 | Automation | 4 | 2 | 1 | 1 |
-| **All** | **215** | **56** | **50** | **27** |
+| **All** | **216** | **56** | **49** | **27** |
 
 The counts are of the rows below, so they weigh a small feature like a large one. The backlog,
 not this table, says what matters most.
 
-**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 17 yes, 0 no (window 0, os 0, engine-gap 0), 0 partial, 331 unknown.**
+**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 17 yes, 1 no (window 1, os 0, engine-gap 0), 0 partial, 330 unknown.**
 The **Headless** column at the end of each table says whether `anicraft-cli` and its MCP server (`anicraft-cli mcp`) can do the feature without the desktop window. An empty cell is `unknown`, the starting value. A row can be `yes` only when it cites a command id from the registry the CLI and the MCP server load (see the [command reference](guide/reference/commands.md)); the first rows are marked (a few more already cite ids, such as `align.match_width`, and can be checked next), and `yes` is never written without one. A checked row that isn't reachable says `no (<reach>)` or `partial (<reach>)`, where the reach is `window` (needs the desktop window, a dialog or the pointer), `os` (needs an OS or online service the engine doesn't wrap) or `engine-gap` (could be a command, isn't one yet). A `partial` row's notes also say which part a headless client can do. Update the counts here when you mark rows.
 
 ## Workspace and panels
@@ -172,7 +172,7 @@ The **Headless** column at the end of each table says whether `anicraft-cli` and
 |---|---|---|---|
 | Stroke and fill colours, swap, black and white, none | **done** | |
 | Colour picker: swatches, mixer, hex, alpha | **done** | [#432](https://github.com/storytold/anicraft/issues/432) to [#437](https://github.com/storytold/anicraft/issues/437); a selected solid fill also has a Fill alpha row directly in Properties ([#645](https://github.com/storytold/anicraft/issues/645)). |
-| Live preview on the artwork while pointing at a swatch | **missing** | P-025 ([#436](https://github.com/storytold/anicraft/issues/436)). |
+| Live preview on the artwork while pointing at a swatch | **done** | [#436](https://github.com/storytold/anicraft/issues/436). The picker's swatch under the pointer shows on the selected shapes' fills or strokes (from Properties or the Colour panel) or on the stage colour, until the pointer leaves; only the stage's picture changes, never the document or undo. A gradient or bitmap fill is not previewed (a solid swatch doesn't replace it in the picker either). | no (window) |
 | Solid, linear and radial fills; overflow modes; linear RGB; focal point | **done** | [ADR 0074](adr/0074-gradient-editor-gradient-transform-and-lock-fill.md). |
 | Bitmap fills | **done** | |
 | Gradient and bitmap strokes | **missing** | Proposed in [ADR 0080](adr/0080-drawing-parity-leftovers.md) (P-032). |

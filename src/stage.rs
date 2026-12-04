@@ -1091,7 +1091,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // ---- render the frame -----------------------------------------------------------------
     painter.rect_filled(stage_rect.translate(vec2(3.0, 4.0)), 0.0, T.stage_shadow);
     // Stage colour first, so a picture still rendering never shows as a hole.
-    painter.rect_filled(stage_rect, 0.0, crate::theme::to_color32(app.s.doc.stage.background));
+    painter.rect_filled(stage_rect, 0.0, crate::theme::to_color32(stage_colour(app)));
     if !preview && crate::rulers::grid_under(app) {
         crate::rulers::paint_grid(app, &painter, geo, stage_rect, ppp);
     }
@@ -1123,7 +1123,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // The grid under the artwork (ADR 0076): the stage colour is painted under it, and the
         // tiles come without it.
         let grid_under = crate::rulers::grid_under(app) && !preview;
-        let bg = (!grid_under).then_some(app.s.doc.stage.background);
+        let bg = (!grid_under).then_some(stage_colour(app));
         let stage_px = ((size.x * z).ceil().max(1.0) as u32, (size.y * z).ceil().max(1.0) as u32);
         let px = [(vis.min.x - st_origin.x) * ppp, (vis.min.y - st_origin.y) * ppp, (vis.max.x - st_origin.x) * ppp, (vis.max.y - st_origin.y) * ppp];
         let visible = tiles_for(z, stage_px, px, 0, bg, pasteboard);
@@ -6528,5 +6528,13 @@ mod hide_edges_tests {
         assert!(!app.s.selection.is_empty(), "the drawing is still selected");
         app.tool = Tool::Transform;
         assert!(marks(&mut app) > 0, "Free Transform still shows its handles");
+    }
+}
+
+/// The stage colour as shown: the swatch under the pointer while one is previewed (#436).
+fn stage_colour(app: &App) -> anicraft_engine::doc::Rgba {
+    match app.s.paint_preview {
+        Some(anicraft_engine::paint_preview::PaintPreview::Stage(c)) => c,
+        _ => app.s.doc.stage.background,
     }
 }

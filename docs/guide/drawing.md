@@ -329,7 +329,10 @@ width. The Pencil and the Line tool only draw lines, so they show no fill.
 
 Click any colour swatch to open the colour picker. Along its top are the colour and its
 **hex**; they show the swatch under the pointer as you move over the palette, so you can read
-a colour before you click it. The palette, which opens first, is the 216 web-safe colours in
+a colour before you click it. With shapes selected, the swatch under the pointer also shows on
+them (on their fills from a Fill swatch, on their strokes from a Stroke swatch), and the Stage
+swatch in Properties shows it on the stage, until the pointer moves off: nothing changes until
+you click. The palette, which opens first, is the 216 web-safe colours in
 the order Animate has them (in each block green grows to the right and blue downwards), with
 greys and primaries beside them; a shade or highlight of a colour is usually one cell away.
 The colours you mix or type are kept in the row below for this session. The button at the top
